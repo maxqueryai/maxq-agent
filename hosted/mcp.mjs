@@ -156,7 +156,7 @@ function accountTools(config) {
             if (namespaces.length === 0) {
               throw Object.assign(new Error('This MaxQ account has no project namespaces yet.'), {
                 code: 'no_namespaces',
-                next: 'Offer to set up trajectory recording in the user\'s project and wait for confirmation.',
+                next: 'Offer to set up trace recording in the user\'s project and wait for confirmation.',
               });
             }
             throw Object.assign(new Error('Multiple project namespaces exist; specify namespace on this call.'), {
@@ -276,7 +276,7 @@ function toolCache({ entries = 500, keepMs = 30_000, retryMs = 5000, waitMs = 20
 }
 
 const accountAbout = [
-  'MaxQ hosted trajectory store MCP server (read-only across all projects in your account).',
+  'MaxQ hosted agent trace database MCP server (read-only across all projects in your account).',
   'Namespaces: pass namespace directly when known (never call stats as a warm-up). Call stats with no arguments only to discover namespaces; ask if ambiguous.',
   'Routing: usage (cumulative counters); stats (live namespace dedup/scale or discovery); ' + ROUTING,
   RULES,

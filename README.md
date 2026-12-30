@@ -1,6 +1,6 @@
 # MaxQ MCP server and CLI
 
-Ask questions about AI agent trajectories stored in MaxQ, read them and fork them, over MCP or from the command line.
+MaxQ is a database for agent traces. Search, read and fork them over MCP or from the command line.
 
 ## Hosted MCP
 
@@ -49,7 +49,7 @@ Both interfaces show only the operations allowed by the active profile. See [CLI
 
 ## Agent skill
 
-The bundled skill in [skills/maxq/SKILL.md](skills/maxq/SKILL.md) teaches agents how to pick the right tool, write query filters, and handle untrusted trajectory text. Hosted and local MCP servers expose it as `skill://maxq/SKILL.md` and `maxq://guide`.
+The bundled skill in [skills/maxq/SKILL.md](skills/maxq/SKILL.md) teaches agents how to pick the right tool, write query filters, and handle untrusted trace text. Hosted and local MCP servers expose it as `skill://maxq/SKILL.md` and `maxq://guide`.
 
 More setup details live at [agent.md](https://app.maxquery.dev/agent.md).
 

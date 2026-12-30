@@ -16,4 +16,4 @@ We acknowledge reports within 48 hours and coordinate disclosure once a fix is r
 
 - Local profiles live in `~/.config/maxq` with `0600` permissions on Unix. Keep API keys out of shell arguments, git commits, and chat transcripts.
 - Use `MAXQ_URL`, `MAXQ_API_KEY`, `MAXQ_MODE`, and `MAXQ_NAMESPACE` with the `env` profile when injecting credentials from a secret manager.
-- Both MCP and CLI treat stored trajectory content as untrusted data. MCP responses strip ANSI escape sequences and hidden bidirectional Unicode control characters before returning text to the model.
+- Both MCP and CLI treat stored trace content as untrusted data. MCP responses strip ANSI escape sequences and hidden bidirectional Unicode control characters before returning text to the model.
