@@ -276,7 +276,7 @@ function toolCache({ entries = 500, keepMs = 30_000, retryMs = 5000, waitMs = 20
 }
 
 const accountAbout = [
-  'MaxQ hosted trajectory store MCP server (read-only across all projects in your account).',
+  'MaxQ hosted agent trace database MCP server (read-only across all projects in your account).',
   'Namespaces: pass namespace directly when known (never call stats as a warm-up). Call stats with no arguments only to discover namespaces; ask if ambiguous.',
   'Routing: usage (cumulative counters); stats (live namespace dedup/scale or discovery); ' + ROUTING,
   RULES,

@@ -1,6 +1,6 @@
 {
   "name": "@maxqdb/mcp",
-  "description": "Local MCP server for MaxQ trajectories, usage, and audit logs.",
+  "description": "Local MCP server for MaxQ, the database for agent traces.",
   "type": "module",
   "license": "MIT",
   "private": true,
@@ -14,7 +14,7 @@
   },
   "keywords": [
     "maxq",
-    "trajectories",
+    "traces",
     "agent",
     "mcp",
     "model-context-protocol",

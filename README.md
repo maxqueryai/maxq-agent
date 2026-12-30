@@ -1,6 +1,6 @@
 # MaxQ MCP server and CLI
 
-Ask questions about AI agent trajectories stored in MaxQ, read them and fork them, over MCP or from the command line.
+MaxQ is a database for agent traces. Search, read and fork them over MCP or from the command line.
 
 ## Hosted MCP
 
