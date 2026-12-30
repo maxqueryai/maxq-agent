@@ -156,7 +156,7 @@ function accountTools(config) {
             if (namespaces.length === 0) {
               throw Object.assign(new Error('This MaxQ account has no project namespaces yet.'), {
                 code: 'no_namespaces',
-                next: 'Offer to set up trajectory recording in the user\'s project and wait for confirmation.',
+                next: 'Offer to set up trace recording in the user\'s project and wait for confirmation.',
               });
             }
             throw Object.assign(new Error('Multiple project namespaces exist; specify namespace on this call.'), {

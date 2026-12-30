@@ -51,4 +51,4 @@ Usage counters are cumulative: compare dated snapshots for the same scope. Audit
 
 For a 401, reconnect hosted OAuth or renew the local key. `unsupported` means that the server lacks an operation: update the tools.
 
-Record rollouts and export training batches with the MaxQ Python SDK and a separate namespace-scoped write key. Preserve the original sampled IDs and logprobs. Never rebuild training targets by retokenizing text.
+Record traces and export training batches with the MaxQ Python SDK and a separate namespace-scoped write key. Preserve the original sampled IDs and logprobs. Never rebuild training targets by retokenizing text.
