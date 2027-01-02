@@ -43,7 +43,8 @@ maxq sql "SELECT run_id, steps FROM runs" --save-to runs.csv
 
 The `maxq` commands, their flags and their help come from the server. The first required parameter needs no name,
 the others are flags. Answers are plain text on stdout. Errors go to stderr with exit status 1. `--save-to` writes
-every row to a `.json`, `.jsonl`, `.csv` or `.txt` file and prints only the first rows. If the server has no such
+every row to a new `.json`, `.jsonl`, `.csv` or `.txt` file inside the current folder and prints only the first
+rows; it refuses paths outside that folder and files that already exist. If the server has no such
 tools, `maxq` says so; use `maxq-agent` below.
 
 ```sh

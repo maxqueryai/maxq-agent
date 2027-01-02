@@ -369,8 +369,24 @@ test('save_to writes every row and gives the agent the short text', async t => {
   }
   // Its own file may be written again.
   assert.ok(!(await call('paint', { colour: 'red', save_to: 'a.csv' })).isError);
-  const cli = await maxq(api, 'paint', 'red', '--save-to', 'a.csv');
-  assert.match(cli.stdout, /^Saved 2 rows to .*a\.csv\. First rows:\nid\ntokens remaining: 0\n$/);
+  // A new process may not overwrite that file, and may only write below its own folder.
+  const cli = await maxq(api, 'paint', 'red', '--save-to', 'cli.csv');
+  assert.match(cli.stdout, /^Saved 2 rows to .*cli\.csv\. First rows:\nid\ntokens remaining: 0\n$/);
+  assert.equal(readFileSync(join(api.cwd, 'cli.csv'), 'utf8'), want['a.csv']);
+  const overwrite = await maxq(api, 'paint', 'red', '--save-to', 'a.csv');
+  assert.equal(overwrite.status, 1);
+  assert.match(overwrite.stderr, /exists already/);
+  assert.equal(readFileSync(join(api.cwd, 'a.csv'), 'utf8'), want['a.csv']);
+  const outside = mkdtempSync(join(tmpdir(), 'maxq-cli-out-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, 'keep.csv'), 'keep');
+  for (const name of [join(outside, 'keep.csv'), join(outside, 'new.csv'), '../escape.csv']) {
+    const refused = await maxq(api, 'paint', 'red', '--save-to', name);
+    assert.equal(refused.status, 1, name);
+    assert.match(refused.stderr, /must be a path inside/, name);
+  }
+  assert.deepEqual(readdirSync(outside), ['keep.csv']);
+  assert.equal(readFileSync(join(outside, 'keep.csv'), 'utf8'), 'keep');
 
   api.on.call = res => res.end('{"names":["n"],"types":["VARCHAR"],"rows":1}\n["x"]\n{"saved":1,"text":"."}\n');
   assert.match((await call('paint', { save_to: 'one.txt' })).content[0].text, /^Saved 1 row to /);
