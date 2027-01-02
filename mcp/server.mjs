@@ -93,12 +93,15 @@ function addUnseen(line, bytes) {
 }
 
 // Some clients show the model only structuredContent, so it carries the line too.
-function finish(data, line, ok) {
-  const dropped = { bytes: 0 };
-  data = sanitizeDeep(data, 0, dropped);
-  if (dropped.bytes) line = addUnseen(line, dropped.bytes);
+function finish(data, line, ok, clean = false, text) {
+  if (!clean) {
+    const dropped = { bytes: 0 };
+    data = sanitizeDeep(data, 0, dropped);
+    if (dropped.bytes) line = addUnseen(line, dropped.bytes);
+  }
+  const first = typeof data === 'string' ? data : text ?? JSON.stringify(data);
   return {
-    content: [data, line].map(x => ({ type: 'text', text: typeof x === 'string' ? x : JSON.stringify(x) })),
+    content: [{ type: 'text', text: first }, { type: 'text', text: line }],
     ...(ok ? { structuredContent: { ...data, tokens_remaining: parseInt(line.slice(18)), tokens_remaining_line: line } } : { isError: true }),
   };
 }
@@ -261,7 +264,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
     older[name] = server.registerTool(name, { ...shown(tool), inputSchema: tool.schema }, async (args, ctx) => {
       try {
         return await admitted(ctx, async () => {
-          const input = tool.schema.parse(args ?? {});
+          const input = args ?? {};
           if (name === 'fork' && supportsFormElicitation(server, ctx)) {
             const resp = inputResponse(ctx?.mcpReq?.inputResponses, 'confirm_fork');
             if (resp.kind === 'missing') {
@@ -291,9 +294,10 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
           const raw = await tool.call(input);
           const dropped = { bytes: 0 };
           const result = compact(name, raw, dropped);
+          let content = JSON.stringify(result);
           const size = value => Buffer.byteLength(JSON.stringify(value));
           let unseen = raw[UNSEEN];
-          if (size(result) > 64000) {
+          if (Buffer.byteLength(content) > 64000) {
             const hint = {
               search: 'Lower limit',
               audit: 'Lower limit',
@@ -306,14 +310,15 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
             const keep = ['recorded', 'imported'].find(part => (result[part]?.count || result[part]?.hits?.length) && size(result[part]) < 63000);
             if (!keep) throw Object.assign(
               new Error(`Result exceeds 64 KB. ${hint}.${hosted ? '' : ' Use the CLI for the complete response.'}`),
-              { code: 'too_large', [UNSEEN]: { cut: JSON.stringify(result) } },
+              { code: 'too_large', [UNSEEN]: { cut: content } },
             );
             const left = keep === 'recorded' ? 'imported' : 'recorded';
             unseen = { parts: { ...unseen.parts, [left]: { cut: JSON.stringify(result[left]) } } };
             result[left] = { error: 'too_large', message: 'Both answers exceed 64 KB.',
               next: `Pass history=${left === 'imported'} to ask these runs alone.${size(result[left]) > 63000 ? ` ${hint}.` : ''}` };
+            content = JSON.stringify(result);
           }
-          return finish(result, remaining(result, dropped.bytes ? { ...unseen, bytes: (unseen?.bytes ?? 0) + dropped.bytes } : unseen), true);
+          return finish(result, remaining(result, dropped.bytes ? { ...unseen, bytes: (unseen?.bytes ?? 0) + dropped.bytes } : unseen), true, true, content);
         });
       } catch (error) {
         return refusal(name, error, validFields);
