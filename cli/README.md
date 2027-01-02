@@ -158,7 +158,7 @@ maxq-agent work list
 maxq-agent work forget '{"subject":"user.timezone","kind":"fact"}'
 ```
 
-`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile. `recall` and `list` also work with a read profile.
+`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile. `recall` and `list` also work with a read profile. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs; filter by dataset when counting.
 
 ## Scripts
 
