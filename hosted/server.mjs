@@ -132,6 +132,8 @@ export function createHosted(options) {
     token_endpoint_auth_methods_supported: ['none'],
     revocation_endpoint_auth_methods_supported: ['none'],
     scopes_supported: [scope],
+    // Every redirect carries iss (RFC 9207). Without this field ChatGPT uses a callback address of its own for each connection.
+    authorization_response_iss_parameter_supported: true,
   };
   const resourceMetadata = buildOAuthProtectedResourceMetadata({
     resourceServerUrl: resource,
@@ -242,7 +244,7 @@ export function createHosted(options) {
     if (!client) return res.status(400).json({ error: 'invalid_client',
       error_description: 'Unknown or expired client_id. Clear the saved MaxQ sign-in in your MCP client and connect again.' });
     const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
-    if (!redirectMatches(client.redirect_uris, redirectUri)) {
+    if (!redirectMatches(client.redirect_uris, redirectUri) || !provider.allows(redirectUri)) {
       return res.status(400).json({ error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
     }
     const failRedirect = (code, desc) => {

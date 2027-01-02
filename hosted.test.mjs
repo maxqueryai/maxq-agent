@@ -1083,6 +1083,43 @@ test('production accepts the callbacks of the supported clients and loopback, an
   }
 });
 
+test('ChatGPT is told to use its listed callback, and every redirect names the issuer', async t => {
+  const h = await hostedServer(t, { redirects: redirectsFrom(production) });
+  const metadata = await (await fetch(h.origin + '/.well-known/oauth-authorization-server')).json();
+  assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+  const fixed = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const own = await h.register('198.51.100.6', { redirect_uris: ['https://chatgpt.com/connector/oauth/abc123'] });
+  assert.equal(own.status, 400);
+  const res = await h.register('198.51.100.6', { redirect_uris: [fixed] });
+  assert.equal(res.status, 201);
+  const { client_id } = await res.json();
+  const good = { response_type: 'code', client_id, redirect_uri: fixed, code_challenge: challenge, code_challenge_method: 'S256',
+    state: 'client-state', resource: h.origin + '/mcp', scope: 'trajectories:read' };
+  const ask = fields => fetch(h.origin + '/authorize?' + new URLSearchParams({ ...good, ...fields }),
+    { redirect: 'manual', headers: { 'x-forwarded-for': '198.51.100.7' } });
+  for (const wrong of [{ response_type: 'token' }, { code_challenge_method: 'plain' }, { code_challenge: 'short' },
+    { scope: 'everything' }, { resource: 'no address' }, { resource: 'https://other.example/mcp' }]) {
+    const answer = await ask(wrong);
+    assert.equal(answer.status, 302, JSON.stringify(wrong));
+    const to = new URL(answer.headers.get('location'));
+    assert.equal(to.origin + to.pathname, fixed);
+    assert(to.searchParams.get('error'));
+    assert.equal(to.searchParams.get('iss'), h.origin);
+  }
+});
+
+test('a client that registered before the list is not sent to an address outside it', async t => {
+  const h = await hostedServer(t, { redirects: redirectsFrom(production) });
+  const res = await h.register('198.51.100.8', { redirect_uris: [DEFAULT_HTTPS_REDIRECTS[0]] });
+  const { client_id } = await res.json();
+  const old = 'https://attacker.example/oauth/cb';
+  h.db(d => d.prepare('UPDATE clients SET metadata=replace(metadata,?,?)').run(DEFAULT_HTTPS_REDIRECTS[0], old));
+  const answer = await fetch(h.origin + '/authorize?' + new URLSearchParams({ response_type: 'token', client_id, redirect_uri: old }),
+    { redirect: 'manual', headers: { 'x-forwarded-for': '198.51.100.8' } });
+  assert.equal(answer.status, 400);
+  assert.equal(answer.headers.get('location'), null);
+});
+
 test('the start warns when any public callback is accepted', async t => {
   async function start(more) {
     const dir = mkdtempSync(join(tmpdir(), 'mqs-'));
