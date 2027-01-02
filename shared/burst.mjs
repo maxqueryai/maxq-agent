@@ -71,6 +71,68 @@ function move(line) {
   if (line.waiting.length) line.timer = setTimeout(move, Math.max(next, room ? 0 : line.probe) - now, line).unref();
 }
 
+// The part of fetch's Response that callers here use, over one keep-alive HTTP/1.1 socket.
+function readResponse(res) {
+  let data;
+  const collect = () => data ??= new Promise((resolve, reject) => {
+    const chunks = [];
+    res.on('data', chunk => chunks.push(chunk));
+    res.on('end', () => resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)));
+    res.on('error', reject);
+    res.on('close', () => { if (!res.complete) reject(new Error('aborted')); });
+  });
+  res.cancel = () => { res.destroy(); return Promise.resolve(); };
+  return {
+    status: res.statusCode,
+    ok: res.statusCode >= 200 && res.statusCode < 300,
+    headers: { get: name => res.headers[name.toLowerCase()] ?? null },
+    body: res,
+    text: () => collect().then(buf => buf.toString('utf8')),
+    arrayBuffer: () => collect().then(buf => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)),
+  };
+}
+
+let httpModule, httpsModule;
+
+function open(url, { method = 'GET', headers = {}, body, signal, redirect } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const payload = body == null ? null : Buffer.isBuffer(body) || body instanceof Uint8Array ? body : String(body);
+    const head = { ...headers };
+    if (payload !== null && !('content-length' in head) && !('Content-Length' in head))
+      head['content-length'] = Buffer.byteLength(payload);
+    const transport = target.protocol === 'https:'
+      ? httpsModule ??= process.getBuiltinModule('node:https')
+      : httpModule ??= process.getBuiltinModule('node:http');
+    const req = transport.request(target, { method, headers: head });
+    let res;
+    const done = () => signal?.removeEventListener('abort', abort);
+    const abort = () => {
+      const error = signal.reason ?? new Error('This operation was aborted');
+      req.destroy(error);
+      res?.destroy(error);
+      reject(error);
+    };
+    if (signal) {
+      if (signal.aborted) { reject(signal.reason ?? new Error('This operation was aborted')); return; }
+      signal.addEventListener('abort', abort, { once: true });
+    }
+    req.on('error', error => { done(); reject(signal?.aborted ? signal.reason ?? error : error); });
+    req.on('response', response => {
+      res = response;
+      response.once('close', done);
+      if (response.statusCode > 299 && response.statusCode < 400) {
+        response.resume();
+        done();
+        reject(new TypeError('unexpected redirect'));
+        return;
+      }
+      resolve(readResponse(response));
+    });
+    req.end(payload ?? undefined);
+  });
+}
+
 // fetch in turn. A call keeps its place until its answer is read, because the server counts it until then.
 // `park` runs a wait, during which the call gives up what others may need.
 export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ...init }) {
@@ -100,7 +162,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
       await (from || line.active + 1 > line.limit ? park(enter) : enter());
       // The time for the answer starts here, after the wait.
       const signals = [seconds && AbortSignal.timeout(seconds * 1000), !write && signal].filter(Boolean);
-      const response = await fetch(url, { ...init, signal: AbortSignal.any(signals) });
+      const response = await open(url, { ...init, signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] });
       const { status } = response, now = Date.now();
       if (response.ok && response.body) {
         line.limit += 1 / line.limit;
@@ -108,7 +170,12 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
         line.probe = now + 100;
         line.down = 0;
         call.refusal = null;
-        return new Response(response.body.pipeThrough(new TransformStream({ flush: leave, cancel: leave })), response);
+        let released = false;
+        const settle = () => { if (!released) { released = true; leave(); } };
+        response.body.once('end', settle);
+        response.body.once('close', settle);
+        response.body.once('error', settle);
+        return response;
       }
       if (status !== 429 && status !== 503) {
         leave();
@@ -120,7 +187,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
       // INDEXING is an answer that tells how far the server is.
       if (status === 503 && (write || body?.code === 'INDEXING')) {
         leave();
-        return new Response(text, response);
+        return response;
       }
       line.limit = line.active - 1;
       if (probing) line.pause = Math.min(1000, line.pause * 2);
@@ -132,7 +199,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
         if (line.down > 3) line.limit = Infinity;
         if (down > 3 || line.down > 3) {
           leave();
-          return new Response(text, response);
+          return response;
         }
       }
       call.refusal = line.refusal = { status, text };
