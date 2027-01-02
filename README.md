@@ -166,6 +166,8 @@ on a finished run returns `already_finished`. `append` returns `run_closed` for 
 `unknown_outcome_run` for one closed without an outcome; `finish` returns `unknown_outcome_run` for the latter.
 Imported runs and token-batch runs are read-only here. Other failures name the recovery step in `hint`/`next`.
 
+On a chat/ATIF run, `step` (zero-based engine index from `replay`) and `atif_step` (one-based ATIF step count) are different indexes: an ATIF fork projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)` and then `finish` (or `AgentSession.resume(...).finish(status=...)`).
+
 ## Lost answers and retries
 
 Transient read failures set `retryable: true`; a broken or empty read answer can be retried after checking. Treat a

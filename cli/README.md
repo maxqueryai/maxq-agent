@@ -147,6 +147,8 @@ change returns `already_finished`. `append` returns `run_closed` for a finished 
 closed without an outcome; `finish` also returns `unknown_outcome_run` for the latter. Imported runs and token-batch
 runs are read-only here, and `final_metrics` on a Running engine run returns `not_atif`.
 
+On a chat/ATIF run, `step` and `atif_step` are different indexes: an ATIF fork keeps ATIF steps and projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)`, then `finish`.
+
 ## Persistent memory
 
 Memory operations work with any read or write profile and are stored as trace runs in dataset `memory`. With a write profile named `work`:
