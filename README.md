@@ -168,8 +168,9 @@ records the outcome once with no steps and no `final_metrics`; segmented runs st
 `run_closed` for a finished run and `unknown_outcome_run` for one closed without an outcome. `append` and `finish`
 accept an optional `request_id` (1–128 bytes, generated if omitted and named in an uncertain-outcome error);
 repeating the same call and content with the same ID stores once and returns the run as it is now, even after another
-writer advanced the run or the first append closed it; a different change needs a new ID. Imported runs and
-token-batch runs are read-only here. Other failures name the recovery step in `hint`/`next`.
+writer advanced the run or the first append closed it; a different change needs a new ID. Servers that predate
+`request_id` refuse it. Imported runs and token-batch runs are read-only here. Other failures name the recovery step
+in `hint`/`next`.
 
 On a chat/ATIF run, `step` (zero-based engine index from `replay`) and `atif_step` (one-based ATIF step count) are different indexes: an ATIF fork keeps ATIF steps and projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)` and then `finish` (or `AgentSession.resume(...).finish(status=...)`). When the parent has an ATIF document, the `fork_run` child keeps a cut copy of the parent ATIF document with `session_id` set to the child run ID, so ATIF prompt tools and `atif_steps` work on the child. Children of chat, synced-session and imported parents have no ATIF document: continue those with engine `steps`, and use `prompt_before` instead of `model_input`.
 
