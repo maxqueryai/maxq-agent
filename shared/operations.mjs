@@ -68,6 +68,8 @@ const requestIdField = z.string().refine(value => {
 }, 'Use 1 to 128 UTF-8 bytes.').describe('Request ID for a safe retry (generated if omitted); reuse it with the same content.');
 const writeUncertain = (what, requestId) =>
   `${what} outcome unknown. Send the same call again with request_id "${requestId}" and the same content; the server stores it once. Use a new request_id for a different change.`;
+const hasRequestMark = (steps, requestId) =>
+  steps.some(step => step?.attributes?.['maxq.request']?.id === requestId);
 const hints = {
   400: 'Check input fields against the tool schema.',
   401: 'Key expired, revoked or invalid. Run PROFILE renew with the installed MaxQ command for a saved profile, or replace MAXQ_API_KEY and restart MCP.',
@@ -1683,12 +1685,13 @@ export function operations(config) {
           try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
           const explicit = parent.run.tags?.logged_ids === true;
+          const marked = supplied && hasRequestMark(parent.steps, requestId);
           const newDoc = cloneAtifDocument(doc);
           const projection = [];
           for (const rawStep of atif_steps) {
             const expected = newDoc.steps.length + 1;
             const step = rawStep.step_id === undefined ? { ...rawStep, step_id: expected } : rawStep;
-            if (rawStep.step_id !== undefined && Number.isInteger(step.step_id) && step.step_id >= 1) {
+            if (marked && rawStep.step_id !== undefined && Number.isInteger(step.step_id) && step.step_id >= 1) {
               const existing = newDoc.steps[step.step_id - 1];
               if (existing && serializeAtif(existing) === serializeAtif(step)) {
                 if (!explicit && atifHasIds([step]))
