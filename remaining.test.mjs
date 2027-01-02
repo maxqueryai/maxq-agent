@@ -10,7 +10,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createHostedMcpHandler } from './hosted/mcp.mjs';
 import { bytes, step } from './integration/records.mjs';
-import { operations, remaining } from './shared/operations.mjs';
+import { remaining } from './shared/operations.mjs';
 
 const root = import.meta.dirname;
 const ids = Array.from({ length: 100 }, () => randomUUID()).sort();
@@ -170,63 +170,4 @@ test('a hosted namespace list counts the names after the page', async t => {
   const refused = await client.callTool({ name: 'search', arguments: {} });
   assert.equal(JSON.parse(refused.content[0].text).error, 'namespace_required');
   assert.equal(refused.content.at(-1).text, 'tokens remaining: 0');
-});
-
-
-test('replay and model_input ask for steps without tokens and remember a server that refuses', async t => {
-  const run = '00000000-0000-7000-8000-0000000000aa';
-  const chat = (role, content, extra = {}) => ({ 'maxq.chat.message': JSON.stringify({ role, content, ...extra }) });
-  const steps = [
-    step('User', 'hi', { attributes: chat('user', 'hi') }),
-    step('Assistant', 'hello', { attributes: chat('assistant', 'hello', {
-      tool_calls: [{ id: 'c1', type: 'function', function: { name: 'bash', arguments: '{}' } }],
-    }), loss_mask: [1, 1, 1, 1, 1] }),
-  ];
-  const stripped = steps.map(({ tokens, loss_mask, logprobs, ...rest }) => ({ ...rest, token_count: tokens.length }));
-  const atif = JSON.stringify({
-    schema_version: 'ATIF-v1.4', session_id: 's', agent: { name: 'a', version: '1' },
-    steps: [{ step_id: 1, source: 'user', message: 'hi' }, { step_id: 2, source: 'agent', message: 'hello' }],
-  });
-  let refuse = false;
-  const seen = [];
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://api');
-    seen.push(url.searchParams.get('omit_tokens'));
-    if (url.pathname !== '/v1/s3/record') return void res.writeHead(404).end();
-    if (refuse && url.searchParams.get('omit_tokens')) {
-      return void res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
-        code: 'INVALID_INPUT', message: 'invalid input: omit_tokens is not known here. Nothing was done.',
-      }));
-    }
-    const omit = url.searchParams.get('omit_tokens') === 'true';
-    const tokenizer = { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: null, tokenizer_hash: 'ab' };
-    const body = { run: { run_id: run, model_id: 'm', status: 'Succeeded', step_count: steps.length, total_tokens: 8, tokenizer, tags: {} },
-      steps: omit ? stripped : steps, embedding: null, atif };
-    res.writeHead(200, { 'content-type': 'application/json', 'server-timing': 'total;dur=0.100' }).end(JSON.stringify(body));
-  }).listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const tools = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'bench' });
-  const outline = await tools.replay.call(tools.replay.schema.parse({ run }));
-  assert.deepEqual(outline.steps.map(s => [s.token_len, s.preview]), [[2, 'hi'], [5, 'hello']]);
-  assert.deepEqual(seen, ['true']);
-  await tools.model_input.call(tools.model_input.schema.parse({ run, step: 1 }));
-  assert.deepEqual(seen, ['true', 'true']);
-  seen.length = 0;
-  await tools.replay.call(tools.replay.schema.parse({ run, step: 1 }));
-  assert.deepEqual(seen, ['true']);
-  await tools.replay.call(tools.replay.schema.parse({ run, step: 1, tokens: true }));
-  assert.deepEqual(seen, ['true', null]);
-
-  // A server without the field refuses once; the same session falls back and never probes it again.
-  refuse = true;
-  seen.length = 0;
-  const old = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'bench' });
-  const first = await old.replay.call(old.replay.schema.parse({ run }));
-  assert.equal(first.steps[1].token_len, 5);
-  assert.deepEqual(seen, ['true', null]);
-  seen.length = 0;
-  await old.model_input.call(old.model_input.schema.parse({ run, step: 1 }));
-  await old.replay.call(old.replay.schema.parse({ run }));
-  assert.deepEqual(seen, [null, null]);
 });

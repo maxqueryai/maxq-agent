@@ -6,7 +6,7 @@ import * as zlib from 'node:zlib';
 
 const { gzipSync } = zlib;
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fetchInTurn } from './shared/burst.mjs';
+import { fetchInTurn, zstdUsable } from './shared/burst.mjs';
 
 async function serve(t, handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -27,7 +27,7 @@ test('asks for zstd/gzip, identifies maxq-agent and unpacks text, stream and arr
   const headers = { authorization: 'Bearer test' };
   const first = await fetchInTurn(url + '/one', { headers });
   assert.equal(await first.text(), payload);
-  assert.equal(seen[0].encoding, typeof zlib.createZstdDecompress === 'function' ? 'zstd, gzip' : 'gzip');
+  assert.equal(seen[0].encoding, zstdUsable() ? 'zstd, gzip' : 'gzip');
   assert.equal(seen[0].agent, 'maxq-agent');
   const second = await fetchInTurn(url + '/two', { headers });
   const chunks = [];
@@ -82,25 +82,83 @@ test('a time limit during a compressed body rejects with TimeoutError', async t 
 });
 
 
-test('unpacks zstd answers text, stream and arrayBuffer', { skip: typeof zlib.zstdCompressSync !== 'function' }, async t => {
-  const payload = JSON.stringify({ message: 'zstd '.repeat(30000), ids: Array.from({ length: 10000 }, (_, i) => i) });
-  const compressed = zlib.zstdCompressSync(Buffer.from(payload));
-  const url = await serve(t, (req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-length': compressed.length });
-    res.end(compressed);
-  });
-  const headers = { authorization: 'Bearer test' };
-  const first = await fetchInTurn(url + '/one', { headers });
-  assert.equal(await first.text(), payload);
-  const second = await fetchInTurn(url + '/two', { headers });
+const zstdReady = typeof zlib.zstdCompressSync === 'function' && typeof zlib.zstdDecompressSync === 'function';
+
+async function readResponseBody(response, mode) {
+  if (mode === 'text') return await response.text();
+  if (mode === 'arrayBuffer') return Buffer.from(await response.arrayBuffer()).toString('utf8');
   const chunks = [];
-  for await (const chunk of second.body) chunks.push(chunk);
-  assert.equal(Buffer.concat(chunks).toString('utf8'), payload);
-  const third = await fetchInTurn(url + '/three', { headers });
-  assert.equal(Buffer.from(await third.arrayBuffer()).toString('utf8'), payload);
+  for await (const chunk of response.body) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+test('requests zstd only when the decoder handles multi-frame and truncated frames', { skip: !zstdReady }, () => {
+  const payload = Buffer.from('zstd capability '.repeat(400));
+  const frame = zlib.zstdCompressSync(payload);
+  let multiFrame = false;
+  try {
+    multiFrame = zlib.zstdDecompressSync(Buffer.concat([frame, frame])).equals(Buffer.concat([payload, payload]));
+  } catch {}
+  let truncationRejected = false;
+  try {
+    zlib.zstdDecompressSync(frame.subarray(0, Math.max(1, frame.length >> 1)));
+  } catch {
+    truncationRejected = true;
+  }
+  assert.equal(zstdUsable(), multiFrame && truncationRejected);
 });
 
-test('a corrupt zstd answer rejects instead of hanging', { skip: typeof zlib.zstdCompressSync !== 'function' }, async t => {
+test('zstd multi-frame answers decode only where advertised', { skip: !zstdReady }, async t => {
+  const safe = zstdUsable();
+  const first = JSON.stringify({ part: 'first', text: 'alpha '.repeat(5000) });
+  const second = JSON.stringify({ part: 'second', text: 'beta '.repeat(7000) });
+  const wire = Buffer.concat([
+    zlib.zstdCompressSync(Buffer.from(first)),
+    zlib.zstdCompressSync(Buffer.from(second)),
+  ]);
+  const expected = first + second;
+  let seenEncoding;
+  const url = await serve(t, (req, res) => {
+    seenEncoding = req.headers['accept-encoding'];
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-length': wire.length });
+    res.end(wire);
+  });
+  const headers = { authorization: 'Bearer test' };
+  for (const mode of ['text', 'arrayBuffer', 'body']) {
+    if (safe) {
+      const response = await fetchInTurn(url + '/' + mode, { headers });
+      assert.equal(await readResponseBody(response, mode), expected);
+    } else {
+      await assert.rejects(async () => {
+        const response = await fetchInTurn(url + '/' + mode, { headers });
+        await readResponseBody(response, mode);
+      }, /unsupported content encoding zstd/i);
+    }
+    assert.equal(seenEncoding, safe ? 'zstd, gzip' : 'gzip');
+  }
+});
+
+test('truncated zstd answers reject instead of returning partial data', { skip: !zstdReady }, async t => {
+  const payload = Buffer.from('truncated payload '.repeat(3000));
+  const frame = zlib.zstdCompressSync(payload);
+  const cut = frame.subarray(0, Math.max(1, frame.length >> 1));
+  const url = await serve(t, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-length': cut.length });
+    res.end(cut);
+  });
+  const headers = { authorization: 'Bearer test' };
+  for (const mode of ['text', 'arrayBuffer', 'body']) {
+    const hang = sleep(1500).then(() => {
+      throw new Error('truncated zstd read hung');
+    });
+    await assert.rejects(Promise.race([
+      fetchInTurn(url + '/' + mode, { headers }).then(response => readResponseBody(response, mode)),
+      hang,
+    ]), /unexpected end|unsupported content encoding zstd|Z_BUF_ERROR/i);
+  }
+});
+
+test('a corrupt zstd answer rejects instead of hanging', { skip: !zstdReady }, async t => {
   const bad = Buffer.from('this is not a zstd frame');
   const url = await serve(t, (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-length': bad.length });

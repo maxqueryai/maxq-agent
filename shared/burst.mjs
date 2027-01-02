@@ -4,7 +4,38 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 const calls = new AsyncLocalStorage();
 let tickets = 0;
 const zlib = process.getBuiltinModule('node:zlib');
-const ACCEPT_ENCODING = typeof zlib.createZstdDecompress === 'function' ? 'zstd, gzip' : 'gzip';
+
+function probeZstd() {
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function' ||
+      typeof zlib.createZstdDecompress !== 'function') return false;
+  try {
+    const payload = Buffer.from('maxq zstd capability check '.repeat(4));
+    const frame = zlib.zstdCompressSync(payload);
+    const both = Buffer.concat([payload, payload]);
+    if (!zlib.zstdDecompressSync(Buffer.concat([frame, frame])).equals(both)) return false;
+    let rejectsTruncated = false;
+    try {
+      zlib.zstdDecompressSync(frame.subarray(0, Math.max(1, frame.length >> 1)));
+    } catch {
+      rejectsTruncated = true;
+    }
+    return rejectsTruncated;
+  } catch {
+    return false;
+  }
+}
+
+let zstdOk;
+export function zstdUsable() {
+  if (zstdOk === undefined) zstdOk = probeZstd();
+  return zstdOk;
+}
+
+let acceptEncoding;
+function wantedEncoding() {
+  if (acceptEncoding === undefined) acceptEncoding = zstdUsable() ? 'zstd, gzip' : 'gzip';
+  return acceptEncoding;
+}
 
 // The official TypeScript SDK gives up on a call after 60 s, so a call waits at most 45 s in all.
 const thisCall = (signal, seconds = 45) => calls.getStore() ?? { ticket: tickets++, signal, waited: 0, patience: seconds * 1000 };
@@ -81,7 +112,7 @@ function readResponse(res) {
     ? (sync ? zlib.gunzipSync : zlib.createGunzip)
     : encoding === 'deflate' ? (sync ? zlib.unzipSync : zlib.createUnzip)
       : encoding === 'br' ? (sync ? zlib.brotliDecompressSync : zlib.createBrotliDecompress)
-        : encoding === 'zstd' && typeof zlib.createZstdDecompress === 'function'
+        : encoding === 'zstd' && zstdUsable()
           ? (sync ? zlib.zstdDecompressSync : zlib.createZstdDecompress) : null;
   const sync = encoding && encoding !== 'identity' ? decoderOf(true) : null;
   const create = encoding && encoding !== 'identity' ? decoderOf(false) : null;
@@ -133,6 +164,11 @@ function readResponse(res) {
       res.on('error', e => decoder.destroy(e));
       res.pipe(decoder);
       stream = decoder;
+    } else if (error) {
+      const { Readable } = process.getBuiltinModule('node:stream');
+      stream = new Readable({ read() { this.destroy(error); } });
+      stream.cancel = cancel;
+      return stream;
     } else stream = res;
     stream.cancel = cancel;
     return stream;
@@ -186,7 +222,7 @@ function open(url, { method = 'GET', headers = {}, body, signal, redirect } = {}
     const target = new URL(url);
     const payload = body == null ? null : Buffer.isBuffer(body) || body instanceof Uint8Array ? body : String(body);
     const head = {};
-    for (const [name, value] of Object.entries({ 'accept-encoding': ACCEPT_ENCODING, 'user-agent': 'maxq-agent', ...headers }))
+    for (const [name, value] of Object.entries({ 'accept-encoding': wantedEncoding(), 'user-agent': 'maxq-agent', ...headers }))
       head[name.toLowerCase()] = value;
     if (payload !== null && head['content-length'] === undefined) head['content-length'] = Buffer.byteLength(payload);
     const transport = target.protocol === 'https:'
