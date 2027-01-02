@@ -22,7 +22,8 @@ jobs:
       - run: npm run build
       - run: |
           for file in dist/*.tgz; do
-            test "$(wc -c < "$file")" -le 32768
+            # The memory tools add about 7 KB gzipped to the MCP package; the previous 32 KiB budget left no headroom.
+            test "$(wc -c < "$file")" -le 40960
             tar -tzf "$file" | grep -qx 'package/LICENSE'
             tar -tzf "$file" | grep -qx 'package/README.md'
             tar -xOf "$file" package/package.json | jq -e '
