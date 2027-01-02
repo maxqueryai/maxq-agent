@@ -52,6 +52,19 @@ maxq-agent lab replay '{"run":"RUN_ID"}'
 maxq-agent lab replay '{"run":"RUN_ID","step":0}'
 ```
 
+## Persistent memory
+
+Memory operations work with any read or write profile and are stored as trace runs in dataset `memory`:
+
+```sh
+maxq-agent lab remember '{"content":"The user timezone is Asia/Tokyo.","kind":"fact","subject":"user.timezone","tags":["profile"],"importance":0.8}'
+maxq-agent lab recall '{"query":"timezone"}'
+maxq-agent lab list
+maxq-agent lab forget '{"subject":"user.timezone","kind":"fact"}'
+```
+
+`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile.
+
 ## Scripts
 
 Operations write JSON to stdout. Errors write JSON to stderr and exit with status 1. After either, the last line of stderr is `tokens remaining: X`, an estimate of how much of that answer was left out (`0` = complete, `X+` = at least X). Pipes from stdout still receive only JSON.
