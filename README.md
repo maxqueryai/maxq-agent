@@ -171,9 +171,10 @@ records the outcome once with no steps and no `final_metrics`; segmented runs st
 accept an optional `request_id` (1–128 bytes; on a server that supports it, generated if omitted and named in an
 uncertain-outcome error). A supporting server stores the same call and content once for the same ID and returns the
 run as it is now, even after another writer advanced the run or the first append closed it; a different change needs
-a new ID. Older servers without `request_id` are detected once per URL and work as before: no `request_id` is sent, a
-supplied ID is ignored for normal writes, and repeating over a closed run or finishing a closed `Unknown` outcome
-returns the old error. Imported runs and token-batch runs are read-only here. Other failures name the recovery step
+a new ID. Older servers without `request_id` are detected once per URL: if the caller omits it, no `request_id` is
+sent and writes work as before (a generated ID is omitted and not named in uncertain errors; finishing a closed
+`Unknown` outcome stays refused). A caller-supplied `request_id` is always sent; if the server refuses it, the call
+fails with a clear error and nothing is written. Imported runs and token-batch runs are read-only here. Other failures name the recovery step
 in `hint`/`next`.
 
 On a chat/ATIF run, `step` (zero-based engine index from `replay`) and `atif_step` (one-based ATIF step count) are different indexes: an ATIF fork keeps ATIF steps and projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)` and then `finish` (or `AgentSession.resume(...).finish(status=...)`). When the parent has an ATIF document, the `fork_run` child keeps a cut copy of the parent ATIF document with `session_id` set to the child run ID, so ATIF prompt tools and `atif_steps` work on the child. Children of chat, synced-session and imported parents have no ATIF document: continue those with engine `steps`, and use `prompt_before` instead of `model_input`.
