@@ -22,7 +22,7 @@ jobs:
       - run: npm run build
       - run: |
           for file in dist/*.tgz; do
-            # Memory, trace, branch tools and the lean HTTP transport take the archives to 56,548 (cli) and 58,069 (mcp) bytes.
+            # Memory, trace, branch tools and the lean HTTP transport take the archives to 57,022 (cli) and 58,544 (mcp) bytes.
             test "$(wc -c < "$file")" -le 59392
             tar -tzf "$file" | grep -qx 'package/LICENSE'
             tar -tzf "$file" | grep -qx 'package/README.md'
