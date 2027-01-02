@@ -22,10 +22,10 @@ jobs:
       - run: npm run build
       - run: |
           for file in dist/*.tgz; do
-            # Memory, trace, branch tools and the lean HTTP transport (keep-alive, streaming gzip, headers) take the archives to 58,702 (cli) and 60,201 (mcp) bytes; gate is the next 4 KiB step (15 x 4,096).
-            test "$(wc -c < "$file")" -le 61440
-            tar -tzf "$file" | grep -qx 'package/LICENSE'
-            tar -tzf "$file" | grep -qx 'package/README.md'
+            # Memory, trace, branch tools and the lean HTTP transport take the merged tree to 61,159 (cli) and 62,739 (mcp) bytes; gate is the next 4 KiB step (16 x 4,096). Docs #35 merged tree fits too (60,494 cli / 61,967 mcp).
+            test "$(wc -c < "$file")" -le 65536
+            tar -tzf "$file" | grep -x 'package/LICENSE' >/dev/null
+            tar -tzf "$file" | grep -x 'package/README.md' >/dev/null
             tar -xOf "$file" package/package.json | jq -e '
               .private == true and
               .license == "MIT" and

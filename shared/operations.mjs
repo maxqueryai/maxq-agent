@@ -77,6 +77,10 @@ const requestIdSupport = new Map();
 const requestIdProbes = new Map();
 const unknownRequestId = error => (error?.status === 400 || error?.status === 422) &&
   /unknown field\s+[`'"]?request_id[`'"]?\b/i.test(error?.detail || error?.message || '');
+const isUnsupportedRequestId = error => error?.code === 'unsupported_request_id';
+const unsupportedRequestId = () => fail('This server does not know request_id; nothing was written. Omit request_id or use a server that supports it.', {
+  code: 'unsupported_request_id', retryable: false,
+});
 const rememberRequestIdSupport = (url, value) => {
   if (requestIdSupport.size > 999) requestIdSupport.clear();
   requestIdSupport.set(url, value);
@@ -843,7 +847,7 @@ const everywhere = (config, ask) => async args => {
 export function operations(config) {
   const api = (path, options) => request(config, path, options);
   const prefix = config.namespace;
-  const writeRecord = async (body, { requestId, what, fallback = true }) => {
+  const writeRecord = async (body, { requestId, what, generated, fallback = true }) => {
     const ask = withId => asWrite(() => api('s3/record', {
       query: { prefix },
       body: withId ? { ...body, request_id: requestId } : body,
@@ -852,13 +856,7 @@ export function operations(config) {
           ? 'Append outcome unknown. Check the run step count with replay before retrying; if the new steps are there, do not append again. Otherwise retry with the same arguments.'
           : 'Finish outcome unknown. Check the run status with replay before retrying; if it already shows the intended final status, do not retry. Otherwise retry with the same arguments.',
     }));
-    const supported = requestIdSupport.get(config.url);
-    if (supported === true) return ask(true);
-    if (supported === false) return ask(false);
-    return withRequestIdProbe(config.url, async () => {
-      const known = requestIdSupport.get(config.url);
-      if (known === true) return ask(true);
-      if (known === false) return ask(false);
+    if (!generated) {
       try {
         const result = await ask(true);
         rememberRequestIdSupport(config.url, true);
@@ -866,7 +864,30 @@ export function operations(config) {
       } catch (error) {
         if (!unknownRequestId(error)) throw error;
         rememberRequestIdSupport(config.url, false);
-        if (!fallback) throw error;
+        throw unsupportedRequestId();
+      }
+    }
+    const supported = requestIdSupport.get(config.url);
+    if (supported === true) return ask(true);
+    if (supported === false) {
+      if (!fallback) throw unsupportedRequestId();
+      return ask(false);
+    }
+    return withRequestIdProbe(config.url, async () => {
+      const known = requestIdSupport.get(config.url);
+      if (known === true) return ask(true);
+      if (known === false) {
+        if (!fallback) throw unsupportedRequestId();
+        return ask(false);
+      }
+      try {
+        const result = await ask(true);
+        rememberRequestIdSupport(config.url, true);
+        return result;
+      } catch (error) {
+        if (!unknownRequestId(error)) throw error;
+        rememberRequestIdSupport(config.url, false);
+        if (!fallback) throw unsupportedRequestId();
         return ask(false);
       }
     });
@@ -1735,8 +1756,7 @@ export function operations(config) {
         if (Boolean(steps?.length) === Boolean(atif_steps?.length))
           throw fail('Pass exactly one of steps (engine runs) or atif_steps (ATIF runs).', { code: 'invalid_input' });
         const currentStatus = tidyRun(parent.run).status;
-        const canRepeatClosed = supplied && requestIdSupport.get(config.url) !== false;
-        if (currentStatus !== 'Running' && (currentStatus === 'Unknown' || !canRepeatClosed))
+        if (currentStatus !== 'Running' && (currentStatus === 'Unknown' || !supplied))
           throw (requestIdSupport.get(config.url) === false ? legacyClosedRunError : closedRunError)(parent, 'append steps');
         const base = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision };
         if (parent.atif != null) {
@@ -1747,7 +1767,7 @@ export function operations(config) {
           try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
           const explicit = parent.run.tags?.logged_ids === true;
-          const marked = canRepeatClosed && hasRequestMark(parent.steps, requestId, parent.run.run_id);
+          const marked = supplied && hasRequestMark(parent.steps, requestId, parent.run.run_id);
           const newDoc = cloneAtifDocument(doc);
           const projection = [];
           for (const rawStep of atif_steps) {
@@ -1772,9 +1792,11 @@ export function operations(config) {
           const body = { ...base, steps: projection, atif: serializeAtif(newDoc), ...(status ? { status } : {}) };
           let meta;
           try {
-            meta = await writeRecord(body, { requestId, what: 'Append', fallback: currentStatus === 'Running' });
+            meta = await writeRecord(body, {
+              requestId, what: 'Append', generated: !supplied, fallback: currentStatus === 'Running',
+            });
           } catch (error) {
-            if (currentStatus !== 'Running' && unknownRequestId(error))
+            if (!supplied && currentStatus !== 'Running' && isUnsupportedRequestId(error))
               throw legacyClosedRunError(parent, 'append steps');
             throw error;
           }
@@ -1795,9 +1817,11 @@ export function operations(config) {
         const body = { ...base, steps: built, ...(status ? { status } : {}) };
         let meta;
         try {
-          meta = await writeRecord(body, { requestId, what: 'Append', fallback: currentStatus === 'Running' });
+          meta = await writeRecord(body, {
+            requestId, what: 'Append', generated: !supplied, fallback: currentStatus === 'Running',
+          });
         } catch (error) {
-          if (currentStatus !== 'Running' && unknownRequestId(error))
+          if (!supplied && currentStatus !== 'Running' && isUnsupportedRequestId(error))
             throw legacyClosedRunError(parent, 'append steps');
           throw error;
         }
@@ -1839,15 +1863,14 @@ export function operations(config) {
             code: 'already_finished', next: 'Fork the run and finish the child, or record a new run.',
           });
         };
-        const canWriteClosed = supplied && requestIdSupport.get(config.url) !== false;
         if (current.status === 'Unknown') {
           if (final_metrics !== undefined)
             throw fail('This run is closed without a recorded outcome; it can be told one status but cannot receive final_metrics. ' +
               'Call finish with status only.', {
               code: 'invalid_input', next: 'Call finish with status and no final_metrics.',
             });
-          if (requestIdSupport.get(config.url) === false) throw legacyUnknown();
-        } else if (current.status !== 'Running' && !canWriteClosed) {
+          if (!supplied && requestIdSupport.get(config.url) === false) throw legacyUnknown();
+        } else if (current.status !== 'Running' && !supplied) {
           return closedError();
         }
         const body = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, steps: [], status };
@@ -1868,9 +1891,11 @@ export function operations(config) {
         }
         let meta;
         try {
-          meta = await writeRecord(body, { requestId, what: 'Finish', fallback: current.status === 'Running' });
+          meta = await writeRecord(body, {
+            requestId, what: 'Finish', generated: !supplied, fallback: current.status === 'Running',
+          });
         } catch (error) {
-          if (current.status !== 'Running' && unknownRequestId(error)) {
+          if (!supplied && current.status !== 'Running' && isUnsupportedRequestId(error)) {
             if (current.status === 'Unknown') throw legacyUnknown();
             return closedError();
           }

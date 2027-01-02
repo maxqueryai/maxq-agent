@@ -714,13 +714,13 @@ const rejectsRequestId = body => {
 const requestIdStub = async (t, refuse) => {
   const run = requestIdStubRun('Running');
   const atif = requestIdStubDoc;
-  const state = { run, atif };
+  const state = { run, atif, refuse };
   const { url, requests } = await mock(t, ({ method, path, query, body }) => {
     if (path !== 's3/record') return null;
     if (method === 'GET' && query.run_id === run.run_id)
       return { body: requestIdStubRecord(state.run, state.atif) };
     if (method === 'POST') {
-      const rejected = refuse && rejectsRequestId(body);
+      const rejected = state.refuse && rejectsRequestId(body);
       if (rejected) return rejected;
       if (body.status) state.run = { ...state.run, status: body.status };
       if (body.atif !== undefined) state.atif = body.atif;
@@ -777,6 +777,48 @@ test('the request_id support decision is cached for a URL', async t => {
   assert.equal(posts.length, 3);
   assert.equal(posts.filter(r => 'request_id' in r.body).length, 1);
   assert.equal(posts.filter(r => !('request_id' in r.body)).length, 2);
+});
+
+test('an old server refuses a supplied request_id without writing', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  const calls = [
+    () => invoke(cfg, 'append', {
+      run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }], request_id: 'mine',
+    }),
+    () => invoke(cfg, 'append', {
+      run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }], request_id: 'mine',
+    }),
+    () => invoke(cfg, 'finish', { run: stub.run.run_id, status: 'Succeeded', request_id: 'mine' }),
+  ];
+  for (const call of calls) {
+    await assert.rejects(call(), error => {
+      assert.match(error.message, /does not know request_id/i);
+      assert.match(error.message, /nothing was written/i);
+      assert.equal(error.code, 'unsupported_request_id');
+      return true;
+    });
+  }
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 3);
+  assert.ok(posts.every(r => r.body.request_id === 'mine'));
+  assert.deepEqual([stub.state.run.step_count, stub.state.run.status], [0, 'Running']);
+  assert.equal(JSON.parse(stub.state.atif).steps.length, 1);
+});
+
+test('a supplied request_id is sent after a cached negative decision', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }],
+  });
+  stub.state.refuse = false;
+  const appended = await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 3, source: 'agent', message: 'more' }], request_id: 'mine',
+  });
+  assert.equal(appended.atif_step_count, 3);
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.at(-1).body.request_id, 'mine');
 });
 
 test('an old server keeps refusing finish of a run closed without an outcome', async t => {
