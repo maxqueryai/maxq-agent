@@ -32,13 +32,24 @@ const maxClients = 10000;
 const maxPending = 4096;
 const maxPendingPerClient = 16;
 
+function isPrivateHost(host) {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\.|^10\.|^0\.|^169\.254\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (h === '::1' || h === '::' || /^(fc|fd|fe[89ab]|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(h)) return true;
+  return !h.includes('.');
+}
+
 function redirectAllowed(value, allowed) {
   if (typeof value !== 'string' || !URL.canParse(value) || value.length > 512 || /[\\#\s]/.test(value)) return false;
   const url = new URL(value);
   if (url.username || url.password || url.search) return false;
   const canonical = url.pathname === '/' && !value.endsWith('/') ? url.href.slice(0, -1) : url.href;
   if (canonical !== value) return false;
-  if (url.protocol === 'https:') return allowed.includes(value);
+  if (url.protocol === 'https:') {
+    if (allowed.length) return allowed.includes(value);
+    return !isPrivateHost(url.hostname);
+  }
   return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
 }
 

@@ -117,7 +117,7 @@ export function createHosted(options) {
   }
   if (encryptionKey.length !== 32) throw Error('Expected a 32-byte key');
   const resource = new URL('/mcp', origin);
-  const redirects = [...new Set([...DEFAULT_HTTPS_REDIRECTS, ...(options.redirects || [])])];
+  const redirects = [...new Set(options.redirects || [])];
   const provider = createProvider({ ...options, redirects, resource });
   const allowInsecureIssuer = new URL(origin).protocol === 'http:';
   const asMetadata = {
