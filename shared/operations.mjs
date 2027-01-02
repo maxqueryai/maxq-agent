@@ -24,44 +24,47 @@ export const namespaceId = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA
 const hidden = code => (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069) ||
   code === 0x061C || code === 0xFEFF;
 
+function skipHidden(text, index) {
+  while (index < text.length && hidden(text.charCodeAt(index))) index++;
+  return index;
+}
+
 function csiEnd(text, index) {
   while (index < text.length) {
     const code = text.charCodeAt(index);
     if (hidden(code)) { index++; continue; }
     if (code >= 0x40 && code <= 0x7E) return index + 1;
-    index++;
+    if (code >= 0x20 && code <= 0x3F) { index++; continue; }
+    return null;
   }
-  return text.length;
+  return null;
 }
 
 function oscEnd(text, index) {
   while (index < text.length) {
     const code = text.charCodeAt(index);
     if (hidden(code)) { index++; continue; }
-    if (code === 0x07 || code === 0x9C) return index + 1;
+    if (code === 0x07) return index + 1;
     if (code === 0x1B) {
-      let after = index + 1;
-      while (after < text.length && hidden(text.charCodeAt(after))) after++;
+      const after = skipHidden(text, index + 1);
       if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
     }
     index++;
   }
-  return text.length;
+  return null;
 }
 
 function stringEnd(text, index) {
   while (index < text.length) {
     const code = text.charCodeAt(index);
     if (hidden(code)) { index++; continue; }
-    if (code === 0x9C) return index + 1;
     if (code === 0x1B) {
-      let after = index + 1;
-      while (after < text.length && hidden(text.charCodeAt(after))) after++;
+      const after = skipHidden(text, index + 1);
       if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
     }
     index++;
   }
-  return text.length;
+  return null;
 }
 
 export function sanitizeText(value) {
@@ -69,46 +72,57 @@ export function sanitizeText(value) {
   const text = value;
   const parts = [];
   let index = 0;
-  let pending = 0;
+  let oscNone = false;
+  let stringNone = false;
   while (index < text.length) {
-    let code = text.charCodeAt(index);
-    if (pending) {
-      if (hidden(code)) { index++; continue; }
-      if (code === 0x1B) { pending++; index++; continue; }
-      if (code === 0x5B) { index = csiEnd(text, index + 1); pending--; continue; }
-      if (code === 0x5D) { index = oscEnd(text, index + 1); pending--; continue; }
-      if (code === 0x50 || code === 0x58 || code === 0x5E || code === 0x5F) {
-        index = stringEnd(text, index + 1); pending--; continue;
+    const code = text.charCodeAt(index);
+    if (hidden(code)) { index++; continue; }
+    if (code === 0x1B) {
+      const after = skipHidden(text, index + 1);
+      if (after >= text.length) { index++; continue; }
+      const intro = text.charCodeAt(after);
+      if (intro === 0x5B) {
+        const end = csiEnd(text, after + 1);
+        index = end === null ? after + 1 : end;
+        continue;
       }
-      if (code >= 0x20 && code <= 0x2F) {
-        let after = index;
-        while (after < text.length) {
-          const next = text.charCodeAt(after);
-          if (hidden(next) || (next >= 0x20 && next <= 0x2F)) { after++; continue; }
+      if (intro === 0x5D) {
+        if (oscNone) { index = after + 1; continue; }
+        const end = oscEnd(text, after + 1);
+        if (end === null) { oscNone = true; index = after + 1; } else index = end;
+        continue;
+      }
+      if (intro === 0x50 || intro === 0x58 || intro === 0x5E || intro === 0x5F) {
+        if (stringNone) { index = after + 1; continue; }
+        const end = stringEnd(text, after + 1);
+        if (end === null) { stringNone = true; index = after + 1; } else index = end;
+        continue;
+      }
+      if (intro >= 0x20 && intro <= 0x2F) {
+        let cursor = after;
+        while (cursor < text.length) {
+          const next = text.charCodeAt(cursor);
+          if (hidden(next) || (next >= 0x20 && next <= 0x2F)) { cursor++; continue; }
           break;
         }
-        if (after < text.length && text.charCodeAt(after) >= 0x30 && text.charCodeAt(after) <= 0x7E) {
-          index = after + 1; pending--; continue;
-        }
-        pending = 0; continue;
+        index = cursor < text.length && text.charCodeAt(cursor) >= 0x30 && text.charCodeAt(cursor) <= 0x7E
+          ? cursor + 1 : cursor;
+        continue;
       }
-      if (code >= 0x30 && code <= 0x7E) { index++; pending--; continue; }
-      pending = 0; continue;
+      if (intro >= 0x30 && intro <= 0x7E) { index = after + 1; continue; }
+      index++;
+      continue;
     }
-    if (hidden(code)) { index++; continue; }
-    if (code === 0x1B) { pending = 1; index++; continue; }
-    if (code === 0x9B) { index = csiEnd(text, index + 1); continue; }
-    if (code === 0x9D) { index = oscEnd(text, index + 1); continue; }
-    if (code === 0x90 || code === 0x98 || code === 0x9E || code === 0x9F) {
-      index = stringEnd(text, index + 1); continue;
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0A) || (code >= 0x7F && code <= 0x9F)) {
+      index++;
+      continue;
     }
-    if ((code < 0x20 && code !== 0x09 && code !== 0x0A) || (code >= 0x7F && code <= 0x9F)) { index++; continue; }
     const start = index;
     index++;
     while (index < text.length) {
-      code = text.charCodeAt(index);
-      if (code === 0x1B || hidden(code) || (code < 0x20 && code !== 0x09 && code !== 0x0A) ||
-        (code >= 0x7F && code <= 0x9F)) break;
+      const next = text.charCodeAt(index);
+      if (next === 0x1B || hidden(next) || (next < 0x20 && next !== 0x09 && next !== 0x0A) ||
+        (next >= 0x7F && next <= 0x9F)) break;
       index++;
     }
     parts.push(text.slice(start, index));
@@ -121,16 +135,17 @@ function setOwn(out, key, value) {
   else out[key] = value;
 }
 
-function uniqueKey(out, key) {
-  let suffix = 2;
+function uniqueKey(out, key, nextSuffix) {
+  let suffix = nextSuffix.get(key) ?? 2;
   let candidate = `${key}#${suffix}`;
   while (Object.hasOwn(out, candidate)) candidate = `${key}#${++suffix}`;
+  nextSuffix.set(key, suffix + 1);
   return candidate;
 }
 
-function cleanKey(out, key) {
+function cleanKey(out, key, nextSuffix) {
   const cleaned = sanitizeText(key);
-  return Object.hasOwn(out, cleaned) ? uniqueKey(out, cleaned) : cleaned;
+  return Object.hasOwn(out, cleaned) ? uniqueKey(out, cleaned, nextSuffix) : cleaned;
 }
 
 export function sanitizeValue(value) {
@@ -138,7 +153,8 @@ export function sanitizeValue(value) {
   if (!value || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(sanitizeValue);
   const out = {};
-  for (const [k, v] of Object.entries(value)) setOwn(out, cleanKey(out, k), sanitizeValue(v));
+  const nextSuffix = new Map();
+  for (const [k, v] of Object.entries(value)) setOwn(out, cleanKey(out, k, nextSuffix), sanitizeValue(v));
   return out;
 }
 
@@ -175,7 +191,10 @@ export function sanitizeDeep(value, depth = 0, dropped = null) {
   }
   if (Array.isArray(value)) return value.map(item => sanitizeDeep(item, depth + 1, dropped));
   const out = {};
-  for (const [k, v] of Object.entries(value)) setOwn(out, cleanKey(out, k), sanitizeDeep(v, depth + 1, dropped));
+  const nextSuffix = new Map();
+  for (const [k, v] of Object.entries(value)) {
+    setOwn(out, cleanKey(out, k, nextSuffix), sanitizeDeep(v, depth + 1, dropped));
+  }
   return out;
 }
 

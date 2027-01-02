@@ -10,4 +10,4 @@ process.argv = [...process.argv.slice(0, 2), ...args.filter(arg => arg !== '--me
 await run('maxq-mcp', '<profile> [--memory]', (config, command, args, help, reload) => {
   if (command !== undefined) throw new Error(help.invoke);
   return serve(config, reload, { memory });
-}, fileURLToPath(import.meta.url));
+}, fileURLToPath(import.meta.url), {}, undefined, { memory });

@@ -85,7 +85,7 @@ async function renew(profile) {
   return { profile, renewed: true };
 }
 
-async function connect(args, entry, help) {
+async function connect(args, entry, help, { memory = true } = {}) {
   const register = entry && args.at(-1) === 'codex' && args.length === (args[2] === 'audit' ? 4 : 5);
   if (register) args.pop();
   const [profile, url, mode, namespace] = args;
@@ -101,7 +101,7 @@ async function connect(args, entry, help) {
   } else {
     config = await credential(target);
   }
-  const tools = operations(config);
+  const tools = operations(config, { memory });
   try {
     await (tools.stats || tools.usage).call({});
   } catch (error) {
@@ -137,7 +137,7 @@ export function open(profile) {
   return { config, reload };
 }
 
-export async function run(name, invoke, callback, entry, extra = {}, discover) {
+export async function run(name, invoke, callback, entry, extra = {}, discover, options = {}) {
   executable = name;
   const help = {
     connect: name + ' connect <profile> <origin> <read|write|audit> [corpus]' + (entry ? ' [codex]' : ''),
@@ -154,7 +154,7 @@ export async function run(name, invoke, callback, entry, extra = {}, discover) {
       if (local !== null) return local;
     }
     if (profile.startsWith('-')) throw usage('Unknown option. Run ' + name + ' help.');
-    if (profile === 'connect') return connect([command, ...args], entry, help);
+    if (profile === 'connect') return connect([command, ...args], entry, help, options);
     if (command === 'renew') {
       if (args.length || profile === 'env') throw new Error(help.renew);
       return renew(profile);

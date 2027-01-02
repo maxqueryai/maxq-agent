@@ -111,7 +111,7 @@ test('MCP shows and calls the tools of the server as they are', async t => {
 
 test('forwarded server results and CLI text strip terminal controls unless --raw', async t => {
   const api = await stub(t);
-  const evil = '\x1b\x1b[0m[31mRED\x1b[0m \u202eEVIL \x1b\u202e[31mNESTED\x1b[0m';
+  const evil = '\x1b[31m\x1b[32mRED\x1b[0m \u202eEVIL \x1b\u202e[31mNESTED\x1b[0m';
   const clean = 'RED EVIL NESTED';
   api.on.call = res => res.end(`paint says ${evil}\ntokens remaining: 0`);
   const { call } = await mcp(t, api);
@@ -366,6 +366,15 @@ test('connect, the guide and the inputs name the tools that are there', async t 
   };
   assert.deepEqual(await connect('one'), ['paint', 'mix', 'palette', 'prompt_before', 'recall', 'list']);
   assert.deepEqual(await connect('two', 'write'),
+    ['paint', 'mix', 'palette', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list']);
+  const mcpConnect = async (name, ...extra) => {
+    const { stdout, stderr } = await run(api, 'mcp/mcp.mjs', ...extra, 'connect', name, api.env.MAXQ_URL, 'write', 'sample');
+    assert.equal(stderr, '');
+    return JSON.parse(stdout).tools;
+  };
+  assert.deepEqual(await mcpConnect('mcp-one'),
+    ['paint', 'mix', 'palette', 'prompt_before', 'fork', 'append', 'finish', 'recall', 'list']);
+  assert.deepEqual(await mcpConnect('mcp-two', '--memory'),
     ['paint', 'mix', 'palette', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list']);
   api.on.list = res => refuse(res, 500, 'OOPS', 'no');
   assert.deepEqual(await connect('three'), early);

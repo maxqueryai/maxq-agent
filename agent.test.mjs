@@ -157,24 +157,35 @@ test('local MCP memory writes appear only with --memory or MAXQ_MEMORY', async t
 });
 
 test('sanitizeText strips controls to a fixed point', () => {
-  assert.equal(sanitizeText('\x1b\x1b[0m[31mRED\x1b[0m\u202e'), 'RED');
+  assert.equal(sanitizeText('\x1b[31m\x1b[32mRED\x1b[0m\u202e'), 'RED');
   assert.equal(sanitizeText('\x1b\u202e[31mRED'), 'RED');
   assert.equal(sanitizeText('\u2066\u202e\x1b[31mRED\x1b[0m\u2069'), 'RED');
   assert.equal(sanitizeText('plain'), 'plain');
+  assert.equal(sanitizeText('\x1b\x1b[0m [x] todo'), ' [x] todo');
+  assert.equal(sanitizeText('\x1b]0;title and 3 tests failed\nAssertionError: wrong total'),
+    '0;title and 3 tests failed\nAssertionError: wrong total');
+  assert.equal(sanitizeText('ok\x1b[漢字 中文 123 \n456'), 'ok漢字 中文 123 \n456');
+  assert.equal(sanitizeText(Buffer.from('He said “ok” today. Then it failed', 'utf8').toString('latin1')),
+    'He said âokâ today. Then it failed');
+  const broken = sanitizeText(Buffer.from('✔ done ❌ broke ok', 'utf8').toString('latin1'));
+  assert.ok(![...broken].some(ch => ch.charCodeAt(0) >= 0x80 && ch.charCodeAt(0) <= 0x9f));
+  assert.ok(broken.includes(' done ') && broken.includes(' broke ok'));
   assert.equal(sanitizeText('A\x1b'), 'A');
   assert.equal(sanitizeText('A\x1bcB'), 'AB');
   assert.equal(sanitizeText('A\x1b(0B'), 'AB');
   assert.equal(sanitizeText('A\x1b7B'), 'AB');
   for (const control of ['\x00', '\x07', '\x08', '\r', '\x7f', '\x85', '\x9c'])
     assert.equal(sanitizeText(`A${control}B`), 'AB', JSON.stringify(control));
-  assert.equal(sanitizeText('A\x9b31mB'), 'AB');
-  assert.equal(sanitizeText('A\x9d52;c;QQ==\x9cB'), 'AB');
+  assert.equal(sanitizeText('A\x9b31mB'), 'A31mB');
+  assert.equal(sanitizeText('A\x9d52;c;QQ==\x9cB'), 'A52;c;QQ==B');
   assert.equal(sanitizeText('A\x1b]52;c;QQ==\x07B'), 'AB');
   assert.equal(sanitizeText('A\x1bP1;2qpayload\x1b\\B'), 'AB');
   assert.equal(sanitizeText('A\tB\nC'), 'A\tB\nC');
   assert.equal(sanitizeText('\u200fA\u200e'), '\u200fA\u200e');
   const started = Date.now();
-  assert.equal(sanitizeText('\x1b'.repeat(32768) + '[0m'.repeat(32768)), '');
+  assert.equal(sanitizeText('\x1b'.repeat(32768) + '[0m'.repeat(32768)), '[0m'.repeat(32767));
+  assert.equal(sanitizeText('\x1b]'.repeat(20000)), '');
+  assert.equal(sanitizeText('\x1bP'.repeat(20000)), '');
   assert.ok(Date.now() - started < 2000);
   const collided = sanitizeValue({ a: 1, '\u202ea': 2, 'a#2': 3 });
   assert.deepEqual(Object.values(collided).sort(), [1, 2, 3]);
