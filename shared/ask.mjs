@@ -62,7 +62,10 @@ export function preparing(files, reason = 'It may still be preparing the runs.')
 export async function listTools(config, files) {
   const slot = config.reads?.();
   const response = await send(config, 's3/ask', { query: query(config, files), seconds: 30 });
-  if (response.status === 404) return null;
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return null;
+  }
   if (!response.ok) throw await problem(response, slot);
   const text = await whole(response, slot);
   try {
