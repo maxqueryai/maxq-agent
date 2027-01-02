@@ -483,6 +483,8 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
 
   const appendedAtif = await invoke(cfg, 'append', { run: '11111111-1111-4111-8111-111111111111', atif_steps: [{ source: 'agent', message: 'more', metrics: { prompt_token_ids: [5], completion_token_ids: [6] } }] });
   assert.deepEqual([appendedAtif.appended_steps, appendedAtif.atif_step_count], [2, 3]);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
+  const atifRequestId = lastBody.request_id;
   assert.equal(lastBody.steps.length, 2);
   assert.equal(lastBody.steps[0].role, 'User');
   assert.deepEqual(JSON.parse(lastBody.atif).steps.at(-1).step_id, 3);
@@ -494,6 +496,8 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   await rejected(invoke(cfg, 'append', { run: '11111111-1111-4111-8111-111111111111', steps: [{ role: 'User', text: 'x' }] }), 'atif_run');
   const appendedEngine = await invoke(cfg, 'append', { run: '22222222-2222-4222-8222-222222222222', steps: [{ role: 'Assistant', text: 'done' }], status: 'Succeeded' });
   assert.equal(appendedEngine.appended_steps, 1);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(lastBody.request_id, atifRequestId);
   assert.equal(lastBody.steps[0].role, 'Assistant');
   assert.deepEqual(lastBody.steps[0].tokens, bytes('done'));
   assert.equal(lastBody.steps[0].attributes.content, 'done');
@@ -514,6 +518,7 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(lastBody.status, 'Succeeded');
   assert.equal('total_reward' in lastBody, false);
   assert.equal(lastBody.steps.length, 0);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
 
   const postsBefore = requests.filter(r => r.method === 'POST' && r.path === 's3/record').length;
   const same = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed' });
@@ -524,11 +529,22 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBefore);
   await rejected(invoke(cfg, 'finish', { run: '66666666-6666-4666-8666-666666666666', status: 'Succeeded', final_metrics: { cost: 2 } }), 'already_finished');
   await rejected(invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Succeeded' }), 'already_finished');
-  await rejected(invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded' }), 'unknown_outcome_run');
+  const postsBeforeRetry = requests.filter(r => r.method === 'POST' && r.path === 's3/record').length;
+  const retried = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed', request_id: 'finish-retry-1' });
+  assert.equal(retried.run.status, 'Failed');
+  assert.equal(lastBody.request_id, 'finish-retry-1');
+  assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBeforeRetry + 1);
+  const finishedUnknown = await invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded', request_id: 'unknown-finish' });
+  assert.equal(finishedUnknown.run.status, 'Succeeded');
+  assert.equal(lastBody.request_id, 'unknown-finish');
+  assert.equal(lastBody.status, 'Succeeded');
+  assert.deepEqual(lastBody.steps, []);
+  assert.equal('atif' in lastBody, false);
+  await rejected(invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded', final_metrics: {} }), 'invalid_input');
   await rejected(invoke(cfg, 'finish', { run: '22222222-2222-4222-8222-222222222222', status: 'Succeeded', final_metrics: {} }), 'not_atif');
 });
 
-test('append and finish uncertain outcomes say to check replay before retrying', async t => {
+test('append and finish uncertain outcomes name the request_id to repeat with', async t => {
   const runId = '77777777-7777-4777-8777-777777777777';
   const record = {
     run: { run_id: runId, model_id: 'm', dataset: 'agent', status: 'Running', revision: 1, tags: {}, total_reward: null,
@@ -558,17 +574,96 @@ test('append and finish uncertain outcomes say to check replay before retrying',
   const cfg = config('http://127.0.0.1:' + server.address().port, 'write');
   await assert.rejects(invoke(cfg, 'append', { run: runId, steps: [{ role: 'Assistant', text: 'done' }] }), error => {
     assert.match(error.message, /Append outcome unknown/);
-    assert.match(error.message, /step count with replay/i);
-    assert.doesNotMatch(error.message, /same revision and payload/);
+    assert.match(error.message, /request_id "[0-9a-f-]{36}"/);
+    assert.match(error.message, /Send the same call again/);
+    assert.match(error.message, /same content/);
+    assert.doesNotMatch(error.message, /step count with replay/i);
     return true;
   });
   await assert.rejects(invoke(cfg, 'finish', { run: runId, status: 'Succeeded' }), error => {
     assert.match(error.message, /Finish outcome unknown/);
-    assert.match(error.message, /status with replay/i);
-    assert.doesNotMatch(error.message, /same change/);
+    assert.match(error.message, /request_id "[0-9a-f-]{36}"/);
+    assert.match(error.message, /Send the same call again/);
+    assert.match(error.message, /same content/);
+    assert.doesNotMatch(error.message, /status with replay/i);
     return true;
   });
   assert.equal(posts, 2);
+});
+
+test('a supplied request_id lets a closed run reach the server and keeps explicit ATIF steps unique', async t => {
+  const runId = '88888888-8888-4888-8888-888888888888';
+  const doc = { schema_version: 'ATIF-v1.4', session_id: 'retry-atif', agent: { name: 'a', version: '1' },
+    steps: [{ step_id: 1, source: 'user', message: 'hi' }, { step_id: 2, source: 'agent', message: 'ok' }] };
+  const state = {
+    run: { run_id: runId, model_id: 'm', dataset: 'atif', status: 'Running', revision: 1,
+      tags: { session_id: 'retry-atif' }, total_reward: null, step_count: 2, total_tokens: 2,
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(1), chat_template_hash: null } },
+    steps: [], atif: JSON.stringify(doc),
+  };
+  const { url, requests } = await mock(t, ({ method, path, query, body }) => {
+    if (path === 's3/record' && method === 'GET' && query.run_id === runId)
+      return { body: { run: state.run, steps: state.steps, atif: state.atif } };
+    if (path === 's3/record' && method === 'POST') {
+      const same = body.request_id === 'close-1' && state.closedBy === 'close-1';
+      if (!same) {
+        if (body.atif !== undefined) state.atif = body.atif;
+        state.run = { ...state.run, revision: body.revision + 1, status: body.status ?? state.run.status,
+          step_count: state.run.step_count + body.steps.length };
+        state.steps = body.steps.map((step, i) => i === 0 && body.request_id
+          ? { ...step, attributes: { ...step.attributes, 'maxq.request': { id: body.request_id, run: runId, change: 'x' } } }
+          : step);
+        if (body.request_id === 'close-1') state.closedBy = 'close-1';
+      }
+      return { body: state.run };
+    }
+    return null;
+  });
+  const cfg = config(url, 'write');
+  const first = await invoke(cfg, 'append', {
+    run: runId, atif_steps: [{ step_id: 3, source: 'agent', message: 'done' }], status: 'Succeeded', request_id: 'close-1',
+  });
+  assert.equal(first.run.status, 'Succeeded');
+  assert.equal(first.atif_step_count, 3);
+  const repeat = await invoke(cfg, 'append', {
+    run: runId, atif_steps: [{ step_id: 3, source: 'agent', message: 'done' }], status: 'Succeeded', request_id: 'close-1',
+  });
+  assert.equal(repeat.run.step_count, first.run.step_count);
+  assert.equal(repeat.atif_step_count, 3);
+  assert.equal(JSON.parse(state.atif).steps.length, 3);
+  const posts = requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].body.request_id, 'close-1');
+});
+
+test('an existing explicit ATIF step is refused unless a supplied request_id repeats its stored request', async t => {
+  const runId = '99999999-9999-4999-8999-999999999999';
+  const doc = { schema_version: 'ATIF-v1.4', session_id: 'existing-step', agent: { name: 'a', version: '1' },
+    steps: [{ step_id: 1, source: 'user', message: 'hi' }, { step_id: 2, source: 'agent', message: 'ok' },
+      { step_id: 3, source: 'agent', message: 'x' }] };
+  const state = {
+    run: { run_id: runId, model_id: 'm', dataset: 'atif', status: 'Running', revision: 1,
+      tags: { session_id: 'existing-step' }, total_reward: null, step_count: 3, total_tokens: 3,
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(1), chat_template_hash: null } },
+    steps: [], atif: JSON.stringify(doc),
+  };
+  const { url, requests } = await mock(t, ({ method, path, query }) => {
+    if (path === 's3/record' && method === 'GET' && query.run_id === runId)
+      return { body: { run: state.run, steps: state.steps, atif: state.atif } };
+    if (path === 's3/record' && method === 'POST') return { body: state.run };
+    return null;
+  });
+  const cfg = config(url, 'write');
+  const step3 = { step_id: 3, source: 'agent', message: 'x' };
+  for (const args of [
+    { run: runId, atif_steps: [step3] },
+    { run: runId, atif_steps: [step3], request_id: 'new-id' },
+    { run: runId, atif_steps: [step3, { step_id: 4, source: 'agent', message: 'y' }] },
+  ]) {
+    await rejected(invoke(cfg, 'append', args), 'invalid_input');
+  }
+  assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, 0);
+  assert.equal((state.run.step_count, JSON.parse(state.atif).steps.length), (3, 3));
 });
 
 test('ATIF documents and step helpers validate and project logged IDs', () => {
@@ -598,4 +693,169 @@ test('ATIF documents and step helpers validate and project logged IDs', () => {
   assert.deepEqual(engineTextStep({ role: 'Assistant', tokens: [1, 2] }, { name: 'subword', vocab_size: 4000 }).tokens, [1, 2]);
   const err = failure(Object.assign(new Error('x'), { code: 'invalid_input' }));
   assert.equal(err.error, 'invalid_input');
+});
+
+const requestIdStubRun = status => ({
+  run_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', model_id: 'm', dataset: 'agent', status, revision: 1,
+  tags: status === 'Unknown' ? { 'maxq.outcome': 'unknown' } : {},
+  tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(3), chat_template_hash: null },
+  total_reward: null, step_count: 0, total_tokens: 0,
+});
+const requestIdStubDoc = JSON.stringify({
+  schema_version: 'ATIF-v1.4', session_id: 'request-id-stub', agent: { name: 'a', version: '1' },
+  steps: [{ step_id: 1, source: 'user', message: 'hi' }],
+});
+const requestIdStubRecord = (run, atif = null) => ({ run, steps: [], atif });
+const rejectsRequestId = body => {
+  if (!('request_id' in body)) return null;
+  return { status: 400, body: { code: 'INVALID_INPUT',
+    message: 'invalid input: invalid JSON fields: unknown field `request_id`, expected one of `run_id`, `revision`, `tokenizer`, `steps` Nothing was done.' } };
+};
+const requestIdStub = async (t, refuse) => {
+  const run = requestIdStubRun('Running');
+  const atif = requestIdStubDoc;
+  const state = { run, atif, refuse };
+  const { url, requests } = await mock(t, ({ method, path, query, body }) => {
+    if (path !== 's3/record') return null;
+    if (method === 'GET' && query.run_id === run.run_id)
+      return { body: requestIdStubRecord(state.run, state.atif) };
+    if (method === 'POST') {
+      const rejected = state.refuse && rejectsRequestId(body);
+      if (rejected) return rejected;
+      if (body.status) state.run = { ...state.run, status: body.status };
+      if (body.atif !== undefined) state.atif = body.atif;
+      state.run = { ...state.run, revision: state.run.revision + 1, step_count: state.run.step_count + body.steps.length };
+      return { body: state.run };
+    }
+    return null;
+  });
+  return { url, requests, run, state };
+};
+
+test('request_id falls back on a stub server that rejects the unknown field', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  const appended = await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }],
+  });
+  assert.equal(appended.atif_step_count, 2);
+  const finished = await invoke(cfg, 'finish', { run: stub.run.run_id, status: 'Succeeded' });
+  assert.equal(finished.run.status, 'Succeeded');
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 3);
+  assert.equal(posts.filter(r => 'request_id' in r.body).length, 1);
+  assert.equal(posts.filter(r => !('request_id' in r.body)).length, 2);
+});
+
+test('request_id is sent to a stub server that accepts the field', async t => {
+  const stub = await requestIdStub(t, false);
+  const cfg = config(stub.url, 'write');
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'one' }],
+  });
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 3, source: 'agent', message: 'two' }],
+  });
+  await invoke(cfg, 'finish', { run: stub.run.run_id, status: 'Succeeded' });
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 3);
+  const ids = posts.map(r => r.body.request_id);
+  assert.ok(ids.every(id => typeof id === 'string' && id.length >= 1));
+  assert.equal(new Set(ids).size, 3);
+});
+
+test('the request_id support decision is cached for a URL', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'one' }],
+  });
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 3, source: 'agent', message: 'two' }],
+  });
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 3);
+  assert.equal(posts.filter(r => 'request_id' in r.body).length, 1);
+  assert.equal(posts.filter(r => !('request_id' in r.body)).length, 2);
+});
+
+test('an old server refuses a supplied request_id without writing', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  const calls = [
+    () => invoke(cfg, 'append', {
+      run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }], request_id: 'mine',
+    }),
+    () => invoke(cfg, 'append', {
+      run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }], request_id: 'mine',
+    }),
+    () => invoke(cfg, 'finish', { run: stub.run.run_id, status: 'Succeeded', request_id: 'mine' }),
+  ];
+  for (const call of calls) {
+    await assert.rejects(call(), error => {
+      assert.match(error.message, /does not know request_id/i);
+      assert.match(error.message, /nothing was written/i);
+      assert.equal(error.code, 'unsupported_request_id');
+      return true;
+    });
+  }
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 3);
+  assert.ok(posts.every(r => r.body.request_id === 'mine'));
+  assert.deepEqual([stub.state.run.step_count, stub.state.run.status], [0, 'Running']);
+  assert.equal(JSON.parse(stub.state.atif).steps.length, 1);
+});
+
+test('a supplied request_id is sent after a cached negative decision', async t => {
+  const stub = await requestIdStub(t, true);
+  const cfg = config(stub.url, 'write');
+  await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }],
+  });
+  stub.state.refuse = false;
+  const appended = await invoke(cfg, 'append', {
+    run: stub.run.run_id, atif_steps: [{ step_id: 3, source: 'agent', message: 'more' }], request_id: 'mine',
+  });
+  assert.equal(appended.atif_step_count, 3);
+  const posts = stub.requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.at(-1).body.request_id, 'mine');
+});
+
+test('an old server keeps refusing finish of a run closed without an outcome', async t => {
+  const run = requestIdStubRun('Unknown');
+  const { url, requests } = await mock(t, ({ method, path, query, body }) => {
+    if (path === 's3/record' && method === 'GET' && query.run_id === run.run_id)
+      return { body: requestIdStubRecord(run) };
+    if (path === 's3/record' && method === 'POST') return rejectsRequestId(body) ?? { body: run };
+    return null;
+  });
+  const cfg = config(url, 'write');
+  await rejected(invoke(cfg, 'finish', { run: run.run_id, status: 'Succeeded' }), 'unknown_outcome_run');
+  const posts = requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 1);
+  assert.ok('request_id' in posts[0].body);
+});
+
+test('a forked child does not inherit its parent request mark', async t => {
+  const parentId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const childId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const run = { ...requestIdStubRun('Running'), run_id: childId, dataset: 'atif', tags: { session_id: 'fork-request-mark' }, step_count: 2, total_tokens: 2 };
+  const steps = [
+    { role: 'User', tokens: [104, 105], attributes: { atif_step_id: 1 }, tool_calls: [] },
+    { role: 'Assistant', tokens: [111, 107], attributes: { atif_step_id: 2, 'maxq.request': { id: 'append-2', run: parentId, change: 'x' } }, tool_calls: [] },
+  ];
+  const atif = JSON.stringify({
+    schema_version: 'ATIF-v1.4', session_id: 'fork-request-mark', agent: { name: 'a', version: '1' },
+    steps: [{ step_id: 1, source: 'user', message: 'hi' }, { step_id: 2, source: 'agent', message: 'ok' }],
+  });
+  const { url, requests } = await mock(t, ({ method, path, query }) => {
+    if (path === 's3/record' && method === 'GET' && query.run_id === childId)
+      return { body: { run, steps, atif } };
+    return null;
+  });
+  const cfg = config(url, 'write');
+  await rejected(invoke(cfg, 'append', {
+    run: childId, atif_steps: [{ step_id: 2, source: 'agent', message: 'ok' }], request_id: 'append-2',
+  }), 'invalid_input');
+  assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, 0);
 });
