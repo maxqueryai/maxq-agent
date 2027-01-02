@@ -108,7 +108,7 @@ function finish(data, line, ok) {
 
 const BRANCHING = 'Branching: fork, append, and finish mutate namespace state. Never call fork on tentative or ambiguous requests: inspect first, ' +
   'propose a specific run and step (engine step, or atif_step for ATIF runs), and wait for explicit confirmation before calling fork with confirm=true. ' +
-  'Reuse child_run_id (engine) or child_session_id (ATIF) on uncertain retries. append adds steps to a Running recorded run; finish sets its final status (and ATIF final metrics). ' +
+  'Reuse child_run_id (engine) or child_session_id (ATIF) on uncertain retries, and reuse request_id on repeated append/finish calls. append adds steps to a Running recorded run; finish sets its final status (and ATIF final metrics), or tells a closed unknown outcome once without final_metrics. ' +
   'Token-batch (MQIN) runs and imported runs are read-only.';
 
 export const ROUTING = 'search (metadata pagination); query (counts, groups, top_errors failure diagnosis, cohorts, divergence, step/text filters; ' +

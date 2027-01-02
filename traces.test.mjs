@@ -483,6 +483,8 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
 
   const appendedAtif = await invoke(cfg, 'append', { run: '11111111-1111-4111-8111-111111111111', atif_steps: [{ source: 'agent', message: 'more', metrics: { prompt_token_ids: [5], completion_token_ids: [6] } }] });
   assert.deepEqual([appendedAtif.appended_steps, appendedAtif.atif_step_count], [2, 3]);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
+  const atifRequestId = lastBody.request_id;
   assert.equal(lastBody.steps.length, 2);
   assert.equal(lastBody.steps[0].role, 'User');
   assert.deepEqual(JSON.parse(lastBody.atif).steps.at(-1).step_id, 3);
@@ -494,6 +496,8 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   await rejected(invoke(cfg, 'append', { run: '11111111-1111-4111-8111-111111111111', steps: [{ role: 'User', text: 'x' }] }), 'atif_run');
   const appendedEngine = await invoke(cfg, 'append', { run: '22222222-2222-4222-8222-222222222222', steps: [{ role: 'Assistant', text: 'done' }], status: 'Succeeded' });
   assert.equal(appendedEngine.appended_steps, 1);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(lastBody.request_id, atifRequestId);
   assert.equal(lastBody.steps[0].role, 'Assistant');
   assert.deepEqual(lastBody.steps[0].tokens, bytes('done'));
   assert.equal(lastBody.steps[0].attributes.content, 'done');
@@ -514,6 +518,7 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(lastBody.status, 'Succeeded');
   assert.equal('total_reward' in lastBody, false);
   assert.equal(lastBody.steps.length, 0);
+  assert.match(lastBody.request_id, /^[0-9a-f-]{36}$/);
 
   const postsBefore = requests.filter(r => r.method === 'POST' && r.path === 's3/record').length;
   const same = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed' });
@@ -524,11 +529,22 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBefore);
   await rejected(invoke(cfg, 'finish', { run: '66666666-6666-4666-8666-666666666666', status: 'Succeeded', final_metrics: { cost: 2 } }), 'already_finished');
   await rejected(invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Succeeded' }), 'already_finished');
-  await rejected(invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded' }), 'unknown_outcome_run');
+  const postsBeforeRetry = requests.filter(r => r.method === 'POST' && r.path === 's3/record').length;
+  const retried = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed', request_id: 'finish-retry-1' });
+  assert.equal(retried.run.status, 'Failed');
+  assert.equal(lastBody.request_id, 'finish-retry-1');
+  assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBeforeRetry + 1);
+  const finishedUnknown = await invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded', request_id: 'unknown-finish' });
+  assert.equal(finishedUnknown.run.status, 'Succeeded');
+  assert.equal(lastBody.request_id, 'unknown-finish');
+  assert.equal(lastBody.status, 'Succeeded');
+  assert.deepEqual(lastBody.steps, []);
+  assert.equal('atif' in lastBody, false);
+  await rejected(invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded', final_metrics: {} }), 'invalid_input');
   await rejected(invoke(cfg, 'finish', { run: '22222222-2222-4222-8222-222222222222', status: 'Succeeded', final_metrics: {} }), 'not_atif');
 });
 
-test('append and finish uncertain outcomes say to check replay before retrying', async t => {
+test('append and finish uncertain outcomes name the request_id to repeat with', async t => {
   const runId = '77777777-7777-4777-8777-777777777777';
   const record = {
     run: { run_id: runId, model_id: 'm', dataset: 'agent', status: 'Running', revision: 1, tags: {}, total_reward: null,
@@ -558,17 +574,63 @@ test('append and finish uncertain outcomes say to check replay before retrying',
   const cfg = config('http://127.0.0.1:' + server.address().port, 'write');
   await assert.rejects(invoke(cfg, 'append', { run: runId, steps: [{ role: 'Assistant', text: 'done' }] }), error => {
     assert.match(error.message, /Append outcome unknown/);
-    assert.match(error.message, /step count with replay/i);
-    assert.doesNotMatch(error.message, /same revision and payload/);
+    assert.match(error.message, /request_id "[0-9a-f-]{36}"/);
+    assert.match(error.message, /Send the same call again/);
+    assert.match(error.message, /same content/);
+    assert.doesNotMatch(error.message, /step count with replay/i);
     return true;
   });
   await assert.rejects(invoke(cfg, 'finish', { run: runId, status: 'Succeeded' }), error => {
     assert.match(error.message, /Finish outcome unknown/);
-    assert.match(error.message, /status with replay/i);
-    assert.doesNotMatch(error.message, /same change/);
+    assert.match(error.message, /request_id "[0-9a-f-]{36}"/);
+    assert.match(error.message, /Send the same call again/);
+    assert.match(error.message, /same content/);
+    assert.doesNotMatch(error.message, /status with replay/i);
     return true;
   });
   assert.equal(posts, 2);
+});
+
+test('a supplied request_id lets a closed run reach the server and keeps explicit ATIF steps unique', async t => {
+  const runId = '88888888-8888-4888-8888-888888888888';
+  const doc = { schema_version: 'ATIF-v1.4', session_id: 'retry-atif', agent: { name: 'a', version: '1' },
+    steps: [{ step_id: 1, source: 'user', message: 'hi' }, { step_id: 2, source: 'agent', message: 'ok' }] };
+  const state = {
+    run: { run_id: runId, model_id: 'm', dataset: 'atif', status: 'Running', revision: 1,
+      tags: { session_id: 'retry-atif' }, total_reward: null, step_count: 2, total_tokens: 2,
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(1), chat_template_hash: null } },
+    steps: [], atif: JSON.stringify(doc),
+  };
+  const { url, requests } = await mock(t, ({ method, path, query, body }) => {
+    if (path === 's3/record' && method === 'GET' && query.run_id === runId)
+      return { body: { run: state.run, steps: state.steps, atif: state.atif } };
+    if (path === 's3/record' && method === 'POST') {
+      const same = body.request_id === 'close-1' && state.closedBy === 'close-1';
+      if (!same) {
+        if (body.atif !== undefined) state.atif = body.atif;
+        state.run = { ...state.run, revision: body.revision + 1, status: body.status ?? state.run.status,
+          step_count: state.run.step_count + body.steps.length };
+        if (body.request_id === 'close-1') state.closedBy = 'close-1';
+      }
+      return { body: state.run };
+    }
+    return null;
+  });
+  const cfg = config(url, 'write');
+  const first = await invoke(cfg, 'append', {
+    run: runId, atif_steps: [{ step_id: 3, source: 'agent', message: 'done' }], status: 'Succeeded', request_id: 'close-1',
+  });
+  assert.equal(first.run.status, 'Succeeded');
+  assert.equal(first.atif_step_count, 3);
+  const repeat = await invoke(cfg, 'append', {
+    run: runId, atif_steps: [{ step_id: 3, source: 'agent', message: 'done' }], status: 'Succeeded', request_id: 'close-1',
+  });
+  assert.equal(repeat.run.step_count, first.run.step_count);
+  assert.equal(repeat.atif_step_count, 3);
+  assert.equal(JSON.parse(state.atif).steps.length, 3);
+  const posts = requests.filter(r => r.method === 'POST' && r.path === 's3/record');
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].body.request_id, 'close-1');
 });
 
 test('ATIF documents and step helpers validate and project logged IDs', () => {
