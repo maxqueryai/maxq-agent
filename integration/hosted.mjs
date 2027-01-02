@@ -127,6 +127,11 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   });
   assert.equal(agyReg.status, 201);
   assert.equal((await agyReg.json()).token_endpoint_auth_method, 'none');
+  const capyReg = await register({
+    client_name: 'Capy',
+    redirect_uris: ['https://capy.ai/web/callbacks/mcp'],
+  });
+  assert.equal(capyReg.status, 201);
   const pending = await begin();
   for (const [name, value, error] of [
     ['resource', origin + '/other', 'invalid_target'], ['scope', 'write', 'invalid_scope'],

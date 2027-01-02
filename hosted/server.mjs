@@ -44,6 +44,7 @@ const throttled = { error: 'temporarily_unavailable', error_description: 'Too ma
 export const DEFAULT_HTTPS_REDIRECTS = [
   'https://antigravity.google/oauth-callback',
   'https://antigravity.google.com/oauth/callback',
+  'https://capy.ai/web/callbacks/mcp',
   'https://claude.ai/api/mcp/auth_callback',
   'https://claude.com/api/mcp/auth_callback',
   'https://chatgpt.com/connector_platform_oauth_redirect',
