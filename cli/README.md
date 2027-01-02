@@ -116,7 +116,8 @@ document it returns `not_atif` and points to `prompt_before`.
 
 Write operations need a write profile and only edit recorded runs. They take no reward input: append records steps
 and an optional status; finish records `status` (`Succeeded`, `Failed` or `Cancelled`) and optional ATIF
-`final_metrics`. Imported and token-batch runs are read-only here.
+`final_metrics`, or sets the outcome of a closed `Unknown`-outcome run once. Imported and token-batch runs are
+read-only here.
 
 Engine runs fork at a zero-based `step` (inclusive), append engine steps, and finish with a status. With a write profile
 named `work`:
@@ -144,11 +145,15 @@ with a new session, keep the logged-ID setting, drop `final_metrics`, and return
 takes exactly one of `steps` or `atif_steps` (ATIF steps get the next contiguous `step_id`; metrics token IDs require
 a logged-ID run) and an optional `status` to close in the same write. `finish` returns a finished run unchanged when
 the status matches and `final_metrics` is omitted (on ATIF, equal `final_metrics` also returns unchanged); another
-change returns `already_finished`. `append` returns `run_closed` for a finished run and `unknown_outcome_run` for one
-closed without an outcome; `finish` also returns `unknown_outcome_run` for the latter. Imported runs and token-batch
-runs are read-only here, and `final_metrics` on a Running engine run returns `not_atif`.
+change returns `already_finished`. On a run closed with status `Unknown` (no recorded outcome), `finish` can record
+the outcome once with no steps and no `final_metrics`; segmented runs still refuse the status. `append` returns `run_closed`
+for a finished run and `unknown_outcome_run` for one closed without an outcome. `append` and `finish` accept an
+optional `request_id` (1–128 bytes, generated if omitted and named in an uncertain-outcome error); repeating the same
+call and content with the same ID stores once and returns the run as it is now, even after another writer advanced
+the run or the first append closed it; a different change needs a new ID. Imported runs and token-batch runs are
+read-only here, and `final_metrics` on a Running engine run returns `not_atif`.
 
-On a chat/ATIF run, `step` and `atif_step` are different indexes: an ATIF fork keeps ATIF steps and projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)`, then `finish`. That child has no ATIF document: continue it with engine `steps`, and use `prompt_before` instead of `model_input`.
+On a chat/ATIF run, `step` and `atif_step` are different indexes: an ATIF fork keeps ATIF steps and projects only message steps, so observation tool results stay in the copied ATIF document but are not separate engine steps of the child. To branch at zero-based engine step j with the same engine prefix (including tool-result steps), use the Python SDK `MaxQClient.fork_run(prefix, parent_run_id, at_step=j)`, then `finish`. When the parent has an ATIF document, the `fork_run` child keeps a cut copy of the parent ATIF document with `session_id` set to the child run ID, so ATIF prompt tools and `atif_steps` work on the child. Children of chat, synced-session and imported parents have no ATIF document: continue those with engine `steps`, and use `prompt_before` instead of `model_input`.
 
 ## Persistent memory
 
@@ -219,8 +224,10 @@ Read `hint` and `next` for the recovery step. Transient read failures set `retry
 read answer can be retried after checking. Treat a lost write answer as uncertain:
 
 - **append**: check the run step count with `replay` before retrying. If the new steps are there, do not append again;
-  otherwise retry with the same arguments.
+  otherwise retry with the same arguments. With a `request_id`, repeat the same call and content with that ID instead;
+  the server stores it once even after another writer advanced the run or the first append closed it.
 - **finish**: check the run status with `replay` before retrying. If it already shows the intended final status, do
-  not retry; otherwise retry with the same arguments.
+  not retry; otherwise retry with the same arguments. With a `request_id`, repeat the same call and content with that
+  ID instead; use the ID named in the uncertain-outcome error when one was not supplied, and a new ID for each change.
 - **fork**: never retry automatically with a new ID. Reuse the same `child_run_id` (engine) or `child_session_id`
   (ATIF), or search by `parent_run_id` first.
