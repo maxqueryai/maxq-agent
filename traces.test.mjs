@@ -239,6 +239,33 @@ test('recorded replay maps ATIF steps, decodes byte tokens, and pages recorded t
   });
 });
 
+test('recorded replay uses is_error and error markers from chat messages', async t => {
+  const chat = (message) => ({ 'maxq.chat.message': JSON.stringify(message) });
+  const recorded = {
+    run: { run_id: '44444444-4444-4444-8444-444444444444', model_id: 'm', dataset: 'crew', status: 'Succeeded', revision: 1, tags: {},
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(3), chat_template_hash: null }, total_reward: null },
+    steps: [
+      { role: 'User', tokens: bytes('task'), attributes: {}, tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+      { role: 'Assistant', tokens: bytes('run search'), attributes: chat({ role: 'assistant', content: 'run search' }), tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+      { role: 'ToolResult', tokens: bytes('{"hits":[]}'), attributes: chat({ role: 'tool', content: '{"hits":[]}' }), tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+      { role: 'ToolResult', tokens: bytes('{"code":"not_atif"}'), attributes: chat({ role: 'tool', content: '{"code":"not_atif"}', is_error: true, error: 'not_atif', exit_code: 1 }), tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+      { role: 'Assistant', tokens: bytes('final answer mentions raised InvalidInputError'), attributes: chat({ role: 'assistant', content: 'final answer mentions raised InvalidInputError' }), tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+    ],
+    atif: null,
+  };
+  const { url } = await mock(t, ({ path, query }) => path === 's3/record' && query.run_id === recorded.run.run_id ? { body: recorded } : null);
+  const cfg = config(url);
+  const outline = await invoke(cfg, 'replay', { run: recorded.run.run_id, history: false });
+  assert.equal(outline.total_failed_steps, 1);
+  assert.deepEqual(outline.steps.filter(s => s.failed).map(s => s.step_idx), [3]);
+  const failed = await invoke(cfg, 'replay', { run: recorded.run.run_id, history: false, failed_only: true });
+  assert.deepEqual(failed.steps.map(s => s.step_idx), [3, 4]);
+  assert.equal(failed.steps[0].failed, true);
+  assert.equal(failed.steps[0].derived_error, undefined);
+  assert.equal(failed.structured_failures, undefined);
+  assert.equal(failed.hint, undefined);
+});
+
 test('prompt_before keeps recorded tool calls and flags missing text', async t => {
   const runId = '44444444-4444-4444-8444-444444444444';
   const record = {
