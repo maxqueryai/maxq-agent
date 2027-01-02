@@ -1434,9 +1434,21 @@ export function operations(config) {
           };
         }
         const selected = steps.slice(0, step);
-        const plainMessages = selected.map(s => chatMessageOf(s) ?? {
-          role: String(s.role ?? '').toLowerCase(),
-          content: stepText(s, meta.tokenizer) ?? null,
+        let missingText = false;
+        const plainMessages = selected.map(s => {
+          const recorded = chatMessageOf(s);
+          if (recorded) return recorded;
+          const content = stepText(s, meta.tokenizer) ?? null;
+          const message = { role: String(s.role ?? '').toLowerCase(), content };
+          const calls = (Array.isArray(s.tool_calls) ? s.tool_calls : []).map(call => ({
+            name: call.name ?? null, call_id: call.call_id ?? null,
+          }));
+          if (calls.length) message.tool_calls = calls;
+          if (content === null) {
+            message.content_recorded = false;
+            missingText = true;
+          }
+          return message;
         });
         const tokenIds = selected.flatMap(s => s.tokens ?? []);
         const result = {
@@ -1446,7 +1458,8 @@ export function operations(config) {
           ...(tokens ? { prompt_token_ids: tokenIds } : {}),
           messages: plainMessages,
           note: 'This run has no ATIF document and does not consist only of chat message steps: messages come from recorded chat steps where present, ' +
-            'otherwise from recorded step roles and text; prompt_token_ids are the concatenated recorded step tokens, not a saved model prompt.',
+            'otherwise from recorded step roles and text; prompt_token_ids are the concatenated recorded step tokens, not a saved model prompt.' +
+            (missingText ? ' Steps with no recorded text have content=null and content_recorded=false.' : ''),
         };
         return pageInput(result, paging, tokens);
       },

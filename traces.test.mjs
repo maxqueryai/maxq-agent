@@ -239,6 +239,28 @@ test('recorded replay maps ATIF steps, decodes byte tokens, and pages recorded t
   });
 });
 
+test('prompt_before keeps recorded tool calls and flags missing text', async t => {
+  const runId = '44444444-4444-4444-8444-444444444444';
+  const record = {
+    run: { run_id: runId, model_id: 'm', dataset: 'agent', status: 'Succeeded', revision: 1, tags: {}, total_reward: null,
+      tokenizer: { name: 'real-ids', vocab_size: 2000, tokenizer_hash: Array(32).fill(4), chat_template_hash: null } },
+    steps: [
+      { role: 'User', tokens: [1000, 1001], attributes: {}, tool_calls: [], timestamp_ns: 0, latency_us: 0, reward: null },
+      { role: 'Assistant', tokens: [1002, 1003], attributes: {}, tool_calls: [
+        { name: 'bash', token_start: 0, token_len: 2, call_id: 'call-1', exit_code: null },
+      ], timestamp_ns: 0, latency_us: 0, reward: null },
+    ],
+    atif: null,
+  };
+  const { url } = await mock(t, ({ path, query }) => path === 's3/record' && query.run_id === runId ? { body: record } : null);
+  const got = await invoke(config(url), 'prompt_before', { run: runId, history: false, step: 2 });
+  assert.deepEqual(got.messages, [
+    { role: 'user', content: null, content_recorded: false },
+    { role: 'assistant', content: null, content_recorded: false, tool_calls: [{ name: 'bash', call_id: 'call-1' }] },
+  ]);
+  assert.match(got.note, /content_recorded=false/);
+});
+
 test('model_input and prompt_before page messages, truncate text, and page tokens', async t => {
   const doc = {
     schema_version: 'ATIF-v1.4', session_id: 's1', agent: { name: 'a', version: '1' },
