@@ -292,7 +292,9 @@ test('without a lookup and with nothing imported the answer stays flat', async t
   for (let i = 0; i < 3; i++) assert.equal((await call('query')).count, 3);
   assert.equal(requests.length, 4);
   const empty = await call('query', none);
-  assert.deepEqual([empty.count, empty.imported, empty.note], [0, undefined, undefined]);
+  assert.deepEqual([empty.count, empty.imported], [0, undefined]);
+  assert.equal(empty.note, 'No run matches status Cancelled. Other runs in this collection: Succeeded: 3.');
+  assert.deepEqual(empty.status_counts, { Succeeded: 3 });
 });
 
 test('one collection that fails does not take the answer of the other', async t => {
@@ -356,14 +358,14 @@ test('the lookup is repeated after 10 seconds until both kinds are found', async
   assert.deepEqual(lookups(), [2, 1]);
   for (let i = 0; i < 3; i++, later(20_000)) await call('query', none);
   assert.deepEqual(lookups(), [2, 1]);
-  // With one kind, an empty answer costs one more request.
+  // With one kind, an empty answer repeats the lookup and adds one cached status probe in all.
   for (const runs of [[recordedRuns, []], [[], importedRuns]]) {
     t.mock.timers.reset();
     const one = await inside(t, ...runs);
     await one.call('query');
     one.requests.length = 0;
     for (let i = 0; i < 5; i++) { one.later(1); await one.call('query', none); }
-    assert.equal(one.requests.length, 10);
+    assert.equal(one.requests.length, 11);
   }
   assert.ok(requests.length);
 });
@@ -529,6 +531,7 @@ test('search finds runs by the outcome that it shows, also on an older server', 
       // What the server could not leave out itself is said.
       const extra = older && ['Succeeded', 'Cancelled'].includes(status);
       if (extra) assert.match(page.note, /^1 run.*another outcome.*next_offset/);
+      else if (!wanted.length) assert.match(page.note, /^No run matches status /);
       else if (status !== 'Unknown') assert.equal('note' in page, false);
     }
     const none = await call('search', { status: 'Unknown', tags: { 'maxq.outcome': 'other' }, history: false });

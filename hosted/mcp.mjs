@@ -20,7 +20,7 @@ const hostedLimits = {
 const hostedReads = new AsyncLocalStorage();
 
 // Reads a response up to `limit` bytes. `take` says whether there is room for more in all.
-async function readBounded(response, limit, take) {
+async function readBounded(response, limit, take, binary = false) {
   const tooLarge = bytes => fail(`MaxQ returned more than ${limit / 2 ** 20} MB, the hosted read limit.`, {
     [UNSEEN]: { bytes, more: true }, code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
   });
@@ -43,9 +43,10 @@ async function readBounded(response, limit, take) {
     }
   } catch (error) {
     if (error.code === 'too_large' || error.code === 'busy') throw error;
-    return ''; // The caller reports a failed response.
+    return binary ? new Uint8Array() : ''; // The caller reports a failed response.
   }
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  const joined = Buffer.concat(chunks);
+  return binary ? new Uint8Array(joined) : joined.toString('utf8');
 }
 
 function toolGate(limits) {
@@ -98,16 +99,18 @@ function toolGate(limits) {
       await turn();
       inside = true;
     };
+    const take = bytes => {
+      if (held + bytes > limits.heldBytes) {
+        others = held > reserved;
+        return false;
+      }
+      held += bytes;
+      reserved += bytes;
+      return true;
+    };
     return {
-      read: response => readBounded(response, limits.responseBytes, bytes => {
-        if (held + bytes > limits.heldBytes) {
-          others = held > reserved;
-          return false;
-        }
-        held += bytes;
-        reserved += bytes;
-        return true;
-      }),
+      read: response => readBounded(response, limits.responseBytes, take),
+      readBytes: response => readBounded(response, limits.responseBytes, take, true),
       // Runs a call that only reads. When the bytes of others leave no room, it lets go of its own, waits until
       // another call returns, and reads again. So two calls never wait for each other.
       async run(work) {
@@ -222,7 +225,10 @@ function accountTools(config) {
 }
 
 // Reads outside a tool call have no slot, so only their size is bounded.
-const outside = (config, limit) => ({ ...config, reads: () => ({ read: response => readBounded(response, limit, () => true) }) });
+const outside = (config, limit) => ({ ...config, reads: () => ({
+  read: response => readBounded(response, limit, () => true),
+  readBytes: response => readBounded(response, limit, () => true, true),
+}) });
 
 // What the server offers for the one namespace of a connection: { ask, namespace }, or {} to stay with the older tools.
 // An account with several namespaces has no single list of columns and values, so it stays with them too.

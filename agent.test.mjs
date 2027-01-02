@@ -20,8 +20,8 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 const root = import.meta.dirname;
 const skill = readFileSync(join(root, 'skills/maxq/SKILL.md'), 'utf8');
 const expected = {
-  read: ['stats', 'search', 'query', 'replay', 'model_input', 'recall', 'list'],
-  write: ['stats', 'search', 'query', 'replay', 'model_input', 'fork', 'remember', 'recall', 'forget', 'list'],
+  read: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list'],
+  write: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list'],
   audit: ['usage', 'audit'],
 };
 
@@ -91,7 +91,7 @@ for (const [mode, names] of Object.entries(expected)) {
           assert.ok(tool.title);
           assert.ok(tool.description.includes('Use '), `${tool.name} missing Use trigger`);
           assert.ok(tool.description.includes('Do not use'), `${tool.name} missing Do not use boundary`);
-          assert.equal(tool.annotations.readOnlyHint, !['fork', 'remember', 'forget'].includes(tool.name));
+          assert.equal(tool.annotations.readOnlyHint, !['fork', 'append', 'finish', 'remember', 'forget'].includes(tool.name));
           assert.equal(tool.annotations.openWorldHint, false);
         }
         const skillsClient = new SkillsClient(client);

@@ -125,14 +125,14 @@ test('memory tools follow read and write profiles', { skip }, async t => {
   const read = await mcp(readEnv);
   t.after(() => read.client.close());
   const readNames = (await read.client.listTools()).tools.map(tool => tool.name);
-  assert.deepEqual(readNames, ['stats', 'search', 'query', 'replay', 'model_input', 'recall', 'list']);
+  assert.deepEqual(readNames, ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list']);
   assert.equal((await read.call('recall', { query: 'anything' })).error, false);
   const writeEnv = { ...readEnv, MAXQ_MODE: 'write' };
   const write = await mcp(writeEnv);
   t.after(() => write.client.close());
   const writeNames = (await write.client.listTools()).tools.map(tool => tool.name);
   assert.deepEqual(writeNames,
-    ['stats', 'search', 'query', 'replay', 'model_input', 'fork', 'remember', 'recall', 'forget', 'list']);
+    ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list']);
   const remembered = await write.call('remember', { content: 'Temporary note.', kind: 'observation', ttl_s: 0.05 });
   assert.equal(remembered.error, false, JSON.stringify(remembered.data));
   assert.ok(remembered.data.expires_at_ms > Date.now() - 1000);
