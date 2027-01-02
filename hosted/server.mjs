@@ -40,7 +40,7 @@ const fromLocalProxy = (address, hop) => hop === 0 && (address === '::1' || /^(:
 const perIp = (limit, message) => rateLimit({ windowMs: 60000, limit, standardHeaders: true, legacyHeaders: false, message });
 const throttled = { error: 'temporarily_unavailable', error_description: 'Too many requests. Retry in a minute.' };
 
-// Official HTTPS OAuth callback URIs for hosted/desktop MCP clients.
+// Official HTTPS OAuth callback URIs for hosted/desktop MCP clients. Production allows only these: deploy/maxq-mcp.service.
 export const DEFAULT_HTTPS_REDIRECTS = [
   'https://antigravity.google/oauth-callback',
   'https://antigravity.google.com/oauth/callback',
@@ -375,15 +375,23 @@ export function createHosted(options) {
   return { app, bridge, close };
 }
 
+export const redirectsFrom = env => (env.MAXQ_MCP_REDIRECTS || '').split(',').map(uri => uri.trim()).filter(Boolean);
+
+export const OPEN_REDIRECTS = 'WARNING: MAXQ_MCP_REDIRECTS is not set, so any public HTTPS address can register as an OAuth callback ' +
+  'and receive a login that a user approves. Set it to a comma-separated list of the callbacks you trust. ' +
+  'deploy/maxq-mcp.service has those of the supported clients.';
+
 if (import.meta.main) {
   process.umask(0o077);
   const env = process.env;
   const socket = env.MAXQ_MCP_SOCKET;
+  const redirects = redirectsFrom(env);
+  if (!redirects.length) console.warn(OPEN_REDIRECTS);
   const service = createHosted({
     origin: env.MAXQ_MCP_ORIGIN,
     dashboard: env.BASE_URL,
     api: env.MAXQ_URL,
-    redirects: (env.MAXQ_MCP_REDIRECTS || '').split(',').filter(Boolean),
+    redirects,
     database: env.MAXQ_MCP_DB,
     encryptionKey: readFileSync(join(env.CREDENTIALS_DIRECTORY, 'grant-key')),
     posthogToken: env.POSTHOG_PROJECT_TOKEN,
