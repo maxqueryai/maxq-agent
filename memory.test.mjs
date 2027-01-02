@@ -136,6 +136,13 @@ test('memory refuses secrets, labels runs Unknown, dedupes TTL and deletes oldes
     assert.match(refused.data.message, /secret or credential/);
     assert.equal(refused.data.message.includes(secret), false);
   }
+  const unclosed = await call('remember', { content: 'password="hunter2hunter2' });
+  assert.equal(unclosed.error, true, JSON.stringify(unclosed.data));
+  assert.match(unclosed.data.message, /secret or credential/);
+  const started = Date.now();
+  const longUnclosed = await call('remember', { content: 'password="C:' + '\\dir'.repeat(40) });
+  assert.equal(longUnclosed.error, true, JSON.stringify(longUnclosed.data));
+  assert.ok(Date.now() - started < 2000, 'secret check must not backtrack');
   assert.equal((await call('list', {})).data.count, 0);
 
   const concise = await call('remember', { content: 'The user prefers concise answers.', kind: 'preference' });

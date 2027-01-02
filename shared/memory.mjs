@@ -30,7 +30,7 @@ const STOPWORDS = new Set([
 
 const SECRET_NAME = String.raw`[A-Z0-9_-]{0,128}(?:SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|(?:AUTH|ACCESS|REFRESH|SESSION)[_-]?TOKEN|_TOKEN(?!S\b))[A-Z0-9_-]{0,128}`;
 const SECRET_YAML = new RegExp(String.raw`^((?<indent> *)["']?${SECRET_NAME}["']?[ \t]*:[ \t]*)[|>][+-]?[1-9]?[ \t]*(?:#[^\r\n]*)?(?:\r?\n\k<indent> +[^\r\n]*)+`, 'im');
-const SECRET_ASSIGNMENT = new RegExp(String.raw`((?<![A-Z0-9_-])${SECRET_NAME}\\?["']?[ \t]*(?:=(?!=)|:(?!:))[ \t]*)(?:(?:\\?"(?:(?!\\?")[^\r\n]|\\[^\r\n])*\\?")|(?:\\?'(?:(?!\\?')[^\r\n]|\\[^\r\n])*\\?')|[^\s"'\\,;{}\[\]|>]+)`, 'i');
+const SECRET_ASSIGNMENT = new RegExp(String.raw`((?<![A-Z0-9_-])${SECRET_NAME}\\?["']?[ \t]*(?:=(?!=)|:(?!:))[ \t]*)(?:(\\?["'])(?:(?!\2)(?:\\[^\r\n]|[^\r\n]))+|[^\s"'\\,;{}\[\]|>]+)`, 'i');
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/=\s\\:,.-]*)/,
   /(?<![A-Za-z0-9])(?:maxq_live|mq|phc|phx|[srp]k_live|[srp]k_test|whsec|hf|npm)_[A-Za-z0-9_-]{16,}/,
