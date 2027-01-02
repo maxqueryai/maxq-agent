@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 // Every request below waits for its turn.
 import { asWrite, fetchInTurn as fetch, forOthers } from './burst.mjs';
+import { memoryTools } from './memory.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -85,12 +86,12 @@ function serverError(text) {
 export const readBody = (response, slot) => slot ? slot.read(response) : response.text().catch(() => '');
 
 // Sends one request and returns the response, whatever its status.
-export async function send(config, path, { query, body, uncertain, accept, seconds = 90 } = {}) {
+export async function send(config, path, { query, body, uncertain, accept, seconds = 90, method } = {}) {
   const slot = config.reads?.();
   if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   return fetch(config.url + '/v1/' + path + search, {
-    method: body ? 'POST' : 'GET',
+    method: method || (body ? 'POST' : 'GET'),
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json', ...(accept ? { accept } : {}) },
     body: JSON.stringify(body), redirect: 'error', park: slot?.park, seconds,
   }).catch(error => {
@@ -930,6 +931,7 @@ export function operations(config) {
       async ({ run, history, step, tokens }) => modelInput(await record(run, history), step, tokens),
     ),
   };
+  if (config.mode === 'read') Object.assign(tools, memoryTools(config, api, tool, fail, ['recall', 'list']));
   if (config.mode === 'write') {
     tools.fork = tool(
       'Fork run',
@@ -962,6 +964,7 @@ export function operations(config) {
       },
       true,
     );
+    Object.assign(tools, memoryTools(config, api, tool, fail, ['remember', 'recall', 'forget', 'list']));
   }
   return tools;
 }
