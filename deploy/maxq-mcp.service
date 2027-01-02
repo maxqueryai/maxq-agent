@@ -14,6 +14,8 @@ Environment=BASE_URL=https://app.maxquery.dev
 Environment=MAXQ_URL=http://127.0.0.1:8080
 Environment=MAXQ_MCP_DB=/var/lib/maxq/mcp/grants.sqlite
 Environment=MAXQ_MCP_SOCKET=/run/maxq-mcp/consent.sock
+# DEFAULT_HTTPS_REDIRECTS of hosted/server.mjs. Loopback addresses are always accepted.
+Environment=MAXQ_MCP_REDIRECTS=https://antigravity.google/oauth-callback,https://antigravity.google.com/oauth/callback,https://capy.ai/web/callbacks/mcp,https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,https://chatgpt.com/connector_platform_oauth_redirect,https://www.cursor.com/agents/mcp/oauth/callback,https://vscode.dev/redirect,https://insiders.vscode.dev/redirect
 LoadCredential=grant-key:/etc/maxq/mcp-grant-key
 RuntimeDirectory=maxq-mcp
 RuntimeDirectoryMode=0750

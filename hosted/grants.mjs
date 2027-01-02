@@ -230,7 +230,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     return { access_token: access, token_type: 'Bearer', refresh_token: refresh, expires_in: ttl, scope };
   }
   return {
-    clientsStore, authorize, consent,
+    clientsStore, authorize, consent, allows: uri => redirectAllowed(uri, redirects),
     close() { clearInterval(timer); db.close(); },
     challengeForAuthorizationCode(client, code) { return grant(client, 'code', code).challenge; },
     exchangeAuthorizationCode(client, code, verifier, redirect, target) {

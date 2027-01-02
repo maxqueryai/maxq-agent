@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { failure } from '../shared/operations.mjs';
+import { failure, sanitizeValue } from '../shared/operations.mjs';
 import { open, profiles, version } from '../shared/profile.mjs';
 import { ask } from './ask.mjs';
 
@@ -14,17 +14,21 @@ function choose() {
   return fail(saved.length ? 'Set MAXQ_PROFILE to one of ' + saved.join(', ') + '.' : 'Save a profile first with maxq-agent connect.');
 }
 
+let raw = false;
 try {
-  const [command = 'help', ...words] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  raw = argv.includes('--raw');
+  const [command = 'help', ...words] = raw ? argv.filter(arg => arg !== '--raw') : argv;
   if (['version', '--version', '-v'].includes(command)) console.log(version);
   else {
     const { config } = open(choose());
     if (config.mode === 'audit') fail('This profile reads audit records only. Use maxq-agent.');
-    const names = await ask(config, command, words, 'maxq');
+    const names = await ask(config, command, words, 'maxq', raw);
     if (names) fail(`Unknown command ${command}. Choose one of ${names.join(', ')}.`);
     if (names === null) fail('This MaxQ server does not have these commands. Use maxq-agent.', 'unsupported');
   }
 } catch (error) {
-  console.error(JSON.stringify(failure(error)));
+  const problem = failure(error);
+  console.error(JSON.stringify(raw ? problem : sanitizeValue(problem)));
   process.exitCode = 1;
 }

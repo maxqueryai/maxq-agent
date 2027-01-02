@@ -130,10 +130,23 @@ try {
       command: bin(config.command.split('/').pop()), args: ['env'], env: writeEnv,
     }));
     const writeTools = (await writeClient.listTools()).tools.map(({ name }) => name);
-    for (const name of ['prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list'])
-      assert.ok(writeTools.includes(name), `built MCP package is missing branch or memory tool ${name}`);
+    for (const name of ['prompt_before', 'fork', 'append', 'finish', 'recall', 'list'])
+      assert.ok(writeTools.includes(name), `built MCP package is missing branch or memory read tool ${name}`);
+    for (const name of ['remember', 'forget'])
+      assert.ok(!writeTools.includes(name), `built MCP package exposed memory write tool ${name} without --memory`);
   } finally {
     await writeClient.close();
+  }
+  const memoryClient = new Client({ name: 'memorycheck', version: '1' });
+  try {
+    await memoryClient.connect(new StdioClientTransport({
+      command: bin(config.command.split('/').pop()), args: ['env', '--memory'], env: writeEnv,
+    }));
+    const memoryTools = (await memoryClient.listTools()).tools.map(({ name }) => name);
+    for (const name of ['prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list'])
+      assert.ok(memoryTools.includes(name), `built MCP package is missing memory write tool ${name} with --memory`);
+  } finally {
+    await memoryClient.close();
   }
   const stats = await client.callTool({ name: 'stats', arguments: {} });
   assert.equal(JSON.parse(stats.content[0].text).run_count, 1);
