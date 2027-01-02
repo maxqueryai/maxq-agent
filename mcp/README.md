@@ -1,33 +1,36 @@
 # MaxQ MCP
 
+Find runs, count outcomes, read what the agent did and tools returned, reconstruct and fork runs, and read usage or
+audit records. Recording, branch finishing, and token-batch reads use the MaxQ Python SDK.
+
 ## Hosted MCP
 
-For read access, point any client with OAuth 2.1 at the hosted server.
+Point any OAuth 2.1 client at the hosted server for read access:
 
 ```text
 https://mcp.maxquery.dev/mcp
 ```
 
-Sign in, approve access, and ask your agent how many runs there are. Zero runs still confirms access.
-
-Use [local stdio](#local) for clients without OAuth, `fork` writes, or tenant `audit` access.
+Sign in and approve access to an account or namespace. Never paste a key into chat. Use [local stdio](#local) for
+clients without OAuth, `fork` writes, or `audit`.
 
 ## Local
 
-Install `@maxqdb/mcp` with Node.js 22.22.2+, 24.15+, or 26+.
+Install `@maxqdb/mcp` (Node.js 22.22.2+, 24.15+, or 26+).
 
 ```sh
 npm install -g --ignore-scripts @maxqdb/mcp
 command -v maxq-mcp
 ```
 
-Reuse a saved CLI profile, or create a read key in [Keys](https://app.maxquery.dev/keys), replace `my-corpus` with your corpus name, and enter the key at the hidden prompt.
+Reuse a profile, or create a read key in [Keys](https://app.maxquery.dev/keys), replace `my-corpus` with your
+namespace, and enter it at the prompt.
 
 ```sh
-maxq-mcp connect lab https://api.maxquery.dev read my-corpus
+maxq-mcp connect lab https://your-maxq-base-url read my-corpus
 ```
 
-In `mcpServers`, use the path that `command -v maxq-mcp` printed.
+Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKILL.md` after restart.
 
 ```json
 {
@@ -40,13 +43,7 @@ In `mcpServers`, use the path that `command -v maxq-mcp` printed.
 }
 ```
 
-Restart the client. Clients with MCP Skills load `skill://maxq/SKILL.md`. Others can read `maxq://guide`, `maxq://operations`, and `maxq://runs/{run}`.
-
 ## Tools by profile
-
-Some servers describe read-only tools of their own, among them `sql`. They replace the read tools below, but do not show runs ingested as token batches, or text stored only as byte tokens. `MAXQ_ALL_TOOLS=1` shows both sets.
-
-`save_to` writes all rows of a result to a file in the folder where the MCP server runs. It never replaces a file that it did not write itself.
 
 | Profile | Tools with other servers |
 | --- | --- |
@@ -54,10 +51,11 @@ Some servers describe read-only tools of their own, among them `sql`. They repla
 | Write | All read tools plus `fork` |
 | Audit | `usage`, `audit` |
 
-Profiles store keys in plaintext in `~/.config/maxq` with owner-only permissions (`0600`) on Unix. Rotate a key with `maxq-mcp lab renew`. See [agent.md](https://app.maxquery.dev/agent.md) for environment-based credentials and audit setup.
+Servers with `--trace-segments` may describe read-only `schema`/`sql`/`explain`/`read` tools; they replace these
+unless `MAXQ_ALL_TOOLS=1`, and omit token-batch runs and byte-only text. `query` counts token-batch runs but
+`replay` cannot open them yet; use Python `client.s3_rebuild`. `fork` creates a `Running` engine child (not ATIF)
+after confirmation; finish with Python `AgentSession.resume` + `finish`; ATIF uses `fork_atif_from_step`.
 
-Results end with `tokens remaining: X`, the estimated tokens left out of that answer (`0` = complete, `+` = at least). It is not the agent's own budget. The older tools keep pure JSON in the first text block.
-
-Calls above your plan's limits wait up to 45 s for their turn before they fail with `busy`.
-
-Never retry `fork` automatically. If its outcome is uncertain, reuse the `child_run_id` to retry.
+Keys live in `~/.config/maxq` (`0600`; rotate with `maxq-mcp lab renew`). See
+[agent.md](https://app.maxquery.dev/agent.md) for setup. A run with `Unknown` status has no known outcome: `Failed`
+and `Succeeded` both leave it out, and some may have failed; count by status and report `Unknown` too.
