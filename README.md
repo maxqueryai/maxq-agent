@@ -42,7 +42,8 @@ See [Local MCP setup](mcp/README.md).
 Some MaxQ servers (`maxq-server --trace-segments`) describe read-only trace tools of their own, among them `sql`,
 and answer with finished text. The clients show these tools as the server describes them and leave out the older
 read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=1` for the local MCP server to show
-both. `fork`, `append`, `finish`, `remember`, `forget`, `usage` and `audit` stay.
+both. `fork`, `append`, `finish`, `usage` and `audit` stay; `remember` and `forget` need a write profile (and on local
+MCP also `--memory` or `MAXQ_MEMORY=1`).
 
 The server's own tools do not show token-batch runs or text stored only as byte tokens. `maxq-agent` and local MCP
 with `MAXQ_ALL_TOOLS=1` read token-batch (MQIN) runs with `replay`; see [Reading runs and inputs](#reading-runs-and-inputs).
@@ -52,10 +53,11 @@ metadata search over recorded and imported runs; an empty final page on a non-em
 (including `no_status` when present) and a note, and `query` with `group: "status"` reports `no_status`.
 
 With other servers, and for a hosted connection to an account with several projects, you get `stats`, `search`,
-`query`, `replay`, `model_input`, `prompt_before`, `recall` and `list`; a write profile adds `fork`, `append`,
-`finish`, `remember` and `forget`. Pass `namespace` on every call for an account-wide hosted connection. A run whose
-status is `Unknown` has no known outcome: `search` for `Failed` or `Succeeded` leaves it out, and some may have
-failed, so count runs by status and report `Unknown` too.
+`query`, `replay`, `model_input`, `prompt_before`, `recall` and `list`; a write profile adds `fork`, `append` and
+`finish`; `remember` and `forget` need a write profile (and on local MCP also `--memory` or `MAXQ_MEMORY=1`). Pass
+`namespace` on every call for an account-wide hosted connection. A run whose status is `Unknown` has no known
+outcome: `search` for `Failed` or `Succeeded` leaves it out, and some may have failed, so count runs by status and
+report `Unknown` too.
 
 ## CLI
 
