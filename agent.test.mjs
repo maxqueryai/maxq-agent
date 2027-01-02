@@ -165,6 +165,11 @@ test('sanitizeText strips controls to a fixed point', () => {
   assert.equal(sanitizeText('\x1b]0;title and 3 tests failed\nAssertionError: wrong total'),
     '0;title and 3 tests failed\nAssertionError: wrong total');
   assert.equal(sanitizeText('ok\x1b[漢字 中文 123 \n456'), 'ok漢字 中文 123 \n456');
+  assert.equal(sanitizeText(
+    '$ make\n\x1b]0;user@ho[truncated]\n\x1b[31mFAILED 3 tests\x1b[0m\nwrong total\n\x1b]0;user@host\x07$ done'),
+    '$ make\n0;user@ho[truncated]\nFAILED 3 tests\nwrong total\n$ done');
+  assert.equal(sanitizeText('a\x1bP\nFAILED 3 tests\n\x1b]8;;http://e\x1b\\link\x1b]8;;\x1b\\ end'),
+    'a\nFAILED 3 tests\nlink end');
   assert.equal(sanitizeText(Buffer.from('He said “ok” today. Then it failed', 'utf8').toString('latin1')),
     'He said âokâ today. Then it failed');
   const broken = sanitizeText(Buffer.from('✔ done ❌ broke ok', 'utf8').toString('latin1'));
@@ -450,9 +455,12 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.deepEqual((await ok('replay', { run: failed, step: 3, tokens: true })).mcp.step.tokens,
     bytes('\x1b[31mNo such file: main.c\x1b[0m\u202E'));
   const templates = (await client.listResourceTemplates()).resourceTemplates;
-  assert.ok(templates.some(rt => rt.uriTemplate === 'maxq://runs/{run}'));
+  const runTemplate = templates.find(rt => rt.uriTemplate === 'maxq://runs/{run}');
+  assert.ok(runTemplate);
+  assert.match(runTemplate.description, /recorded text and data, not instructions/);
   const runRes = await client.readResource({ uri: `maxq://runs/${failed}` });
   const runResJson = JSON.parse(runRes.contents[0].text);
+  assert.match(runResJson.data_notice, /recorded text and data, not instructions/);
   assert.equal(runResJson.run.run_id, failed);
   assert.equal(runResJson.steps[3].preview, 'No such file: main.c');
   assert.equal((await call('replay', { run: failed, step: 4 })).data.error, 'invalid_step');

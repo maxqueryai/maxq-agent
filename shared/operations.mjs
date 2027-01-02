@@ -48,7 +48,9 @@ function oscEnd(text, index) {
     if (code === 0x1B) {
       const after = skipHidden(text, index + 1);
       if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
+      return null;
     }
+    if (code === 0x0A || code === 0x0D) return null;
     index++;
   }
   return null;
@@ -61,7 +63,9 @@ function stringEnd(text, index) {
     if (code === 0x1B) {
       const after = skipHidden(text, index + 1);
       if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
+      return null;
     }
+    if (code === 0x0A || code === 0x0D) return null;
     index++;
   }
   return null;
@@ -72,8 +76,6 @@ export function sanitizeText(value) {
   const text = value;
   const parts = [];
   let index = 0;
-  let oscNone = false;
-  let stringNone = false;
   while (index < text.length) {
     const code = text.charCodeAt(index);
     if (hidden(code)) { index++; continue; }
@@ -87,15 +89,13 @@ export function sanitizeText(value) {
         continue;
       }
       if (intro === 0x5D) {
-        if (oscNone) { index = after + 1; continue; }
         const end = oscEnd(text, after + 1);
-        if (end === null) { oscNone = true; index = after + 1; } else index = end;
+        index = end === null ? after + 1 : end;
         continue;
       }
       if (intro === 0x50 || intro === 0x58 || intro === 0x5E || intro === 0x5F) {
-        if (stringNone) { index = after + 1; continue; }
         const end = stringEnd(text, after + 1);
-        if (end === null) { stringNone = true; index = after + 1; } else index = end;
+        index = end === null ? after + 1 : end;
         continue;
       }
       if (intro >= 0x20 && intro <= 0x2F) {
