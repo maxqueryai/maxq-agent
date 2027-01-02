@@ -1,6 +1,7 @@
 # MaxQ MCP
 
-Find runs, count outcomes, inspect steps and tool results, reconstruct and fork runs, and keep persistent memories. Recording, branch finishing and token-batch reads use the MaxQ Python SDK.
+Find runs, count outcomes, inspect steps and tool results, reconstruct runs and prompt inputs, fork, append and finish
+runs, and keep persistent memories. Recording runs (capture, ingestion, local session sync) uses the MaxQ Python SDK.
 
 ## Hosted MCP
 
@@ -10,7 +11,7 @@ Point any OAuth 2.1 client at the hosted read server:
 https://mcp.maxquery.dev/mcp
 ```
 
-Sign in and approve access to an account or namespace. Never paste a key into chat. Use local stdio without OAuth, for `fork` writes, or for `audit`.
+Sign in and approve access to an account or namespace. Never paste a key into chat. Use local stdio without OAuth, for `fork`, `append` and `finish` writes, or for `audit`.
 
 ## Local
 
@@ -46,14 +47,26 @@ Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKIL
 
 | Profile | Tools with other servers |
 | --- | --- |
-| Read | `stats`, `search`, `query`, `replay`, `model_input`, `recall`, `list` |
-| Write | `stats`, `search`, `query`, `replay`, `model_input`, `recall`, `list`, `fork`, `remember`, `forget` |
+| Read | `stats`, `search`, `query`, `replay`, `model_input`, `prompt_before`, `recall`, `list` |
+| Write | `stats`, `search`, `query`, `replay`, `model_input`, `prompt_before`, `recall`, `list`, `fork`, `append`, `finish`, `remember`, `forget` |
 | Audit | `usage`, `audit` |
 
 Memory tools (`remember`, `recall`, `forget`, `list`) store durable agent memories as trace runs in dataset `memory` with any read or write profile (`remember` and `forget` need write). `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions.
 
-Servers with `--trace-segments` describe read-only `schema`/`sql`/`explain`/`read` tools; they replace these read tools unless `MAXQ_ALL_TOOLS=1`, and omit token-batch runs and byte-only text. `replay` decodes recorded/imported UTF-8 byte-token text. Token-batch runs are counted by `query` with IDs, but `search` has no hits and `replay` says `not_found`; open them with Python `client.s3_rebuild(prefix, run_id)`. `fork` creates a `Running` engine child (not ATIF) after confirmation; finish with Python `AgentSession.resume` + `finish`; ATIF uses `fork_atif_from_step`.
+Servers with `--trace-segments` describe read-only `schema`/`sql`/`explain`/`read` tools; they replace these read tools unless `MAXQ_ALL_TOOLS=1`, and omit token-batch runs and byte-only text.
+
+### Reading runs and inputs
+
+`replay` opens recorded, imported and token-batch (MQIN) runs. Token-batch runs store only step roles and token IDs: no messages, tool calls, timestamps, model or recorded outcome, so their status is `Unknown`. Pass `decode: "utf8-bytes"` for UTF-8-byte token runs (IDs >= 256 fail `cannot_decode`; invalid UTF-8 sets `text_error`), `tokens: true` with `step` and `token_start`/`token_limit` for paged raw IDs (`tokens_truncated`, `next_token_start`), and `failed_only: true` with `decode` to scan decoded text for error patterns (`derived_errors`, `derived_error: true`, `hint`); without `decode`, `failed_only` returns only the final step. `decode` is not for subword tokenizers. `query` accepts `decode: "utf8-bytes"` so `text`, `context`, `top_errors` and `missing_text_steps` cover UTF-8-byte runs; `search` covers recorded and imported runs and returns `status_counts` (including `no_status` when present) on an empty final page of a non-empty namespace; `query` group `status` also reports `no_status`.
+
+`prompt_before` rebuilds the input before zero-based engine step k (`0..step_count`, same indexing as `replay`). Chat recordings return recorded messages and concatenated recorded step tokens (`token_provenance: "recorded_step_ids"`). ATIF runs map to one-based `atif_step_id` and return the rebuilt prompt. Plain engine recordings reconstruct roles/text, preserve recorded tool calls as `tool_calls: [{name, call_id}]`, and mark missing text with `content: null` and `content_recorded: false` plus a note. Token-batch runs answer `token_batch_run` and point to `replay`. `model_input` takes one-based ATIF steps and pages with `message_offset`, `message_limit`, `max_chars` (`content_truncated`/`reasoning_truncated`), and with `tokens: true` `token_offset`/`token_limit`; without ATIF it returns `not_atif` and points to `prompt_before`.
+
+### Branching runs
+
+Write tools only edit recorded runs and take no reward input. `fork` requires `confirm: true` after explicit user confirmation and returns the child run. Engine runs use zero-based `step` (inclusive); ATIF runs use `atif_step` (number of one-based steps kept, 0 keeps none) and optional `child_session_id` (default fresh UUID, must differ from the parent). ATIF forks copy the parent ATIF document with a new session, keep the logged-ID setting, drop `final_metrics`, and return `session_id` and `atif_step_count`. `append` takes exactly one of `steps` (engine: `{message}`, `{role, text}` or `{role, tokens}`) or `atif_steps` (ATIF objects with auto contiguous `step_id`; token IDs need a logged-ID run) plus optional `status` to close in the same write. `finish` sets `status` (`Succeeded`, `Failed` or `Cancelled`) and optional ATIF `final_metrics`; repeating the same status returns unchanged when metrics are omitted (or on ATIF, equal), and other changes on a finished run return `already_finished`. `append` returns `run_closed` for a finished run and `unknown_outcome_run` for one closed without an outcome; `finish` also returns `unknown_outcome_run` for the latter. Imported and token-batch runs are read-only here.
 
 Keys live in `~/.config/maxq` (`0600`; rotate with `maxq-mcp lab renew`). See [agent.md](https://app.maxquery.dev/agent.md) for setup.
 
-`save_to` writes all rows of a result to a file in the folder where the MCP server runs; it never replaces a file it did not write itself. Calls above your plan's limits wait up to 45 s for their turn before they fail with `busy`. Results end with `tokens remaining: X`. Never retry `fork` automatically: without the same `child_run_id`, a retry creates a second branch; reuse the `child_run_id` if the outcome is uncertain.
+`save_to` writes all rows of a result to a file in the folder where the MCP server runs; it never replaces a file it did not write itself. Calls above your plan's limits wait up to 45 s for their turn before they fail with `busy`. Results end with `tokens remaining: X`.
+
+Read `hint` and `next` for the recovery step. Transient read failures set `retryable` to true; a broken or empty read answer can be retried after checking. Treat a lost write answer as uncertain: for `append`, check the run step count with `replay` before retrying (if the new steps are there, do not append again; otherwise retry with the same arguments); for `finish`, check the run status with `replay` (if the intended final status is already recorded, do not retry; otherwise retry with the same arguments); never retry `fork` automatically with a new ID: reuse the same `child_run_id` (engine) or `child_session_id` (ATIF), or search by `parent_run_id` first.

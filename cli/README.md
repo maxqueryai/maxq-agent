@@ -1,7 +1,7 @@
 # MaxQ CLI
 
-Find failed runs, count outcomes, read what an agent did and what its tools returned, reconstruct a run, and keep
-persistent memories from the terminal.
+Find failed runs, count outcomes, read what an agent did and what its tools returned, reconstruct runs and their
+prompt inputs, fork and finish runs, and keep persistent memories from the terminal.
 
 ## Install
 
@@ -13,11 +13,11 @@ npm install -g --ignore-scripts @maxqdb/cli
 
 This installs two commands. `maxq` asks the tools that some servers describe themselves (`schema`, `sql`, `explain`,
 `read`, enabled with `--trace-segments` on the server). `maxq-agent` manages profiles and has operations that work
-with every server.
+with every server, including token-batch replay, prompt history, and the fork/append/finish loop.
 
-To record runs, finish a fork, read exact chat input, or open token-batch/bulk runs, use the MaxQ Python SDK from the
-wheel the server serves at `/v1/sdk/python` (or `pip install ./clients/python` from a checkout). The public
-`maxq-python` and `@maxqdb/js` repositories are an older API generation.
+To record runs (capture, ingestion, local session sync), use the MaxQ Python SDK from the wheel the server serves at
+`/v1/sdk/python` (or `pip install ./clients/python` from a checkout). The public `maxq-python` and `@maxqdb/js`
+repositories are an older API generation.
 
 ## Connect
 
@@ -63,6 +63,7 @@ Copy a run ID from the results and replace `RUN_ID` below to print the step outl
 ```sh
 maxq-agent lab replay '{"run":"RUN_ID"}'
 maxq-agent lab replay '{"run":"RUN_ID","step":0}'
+maxq-agent lab prompt_before '{"run":"RUN_ID","step":0}'
 ```
 
 To rank common errors in failed runs, for example:
@@ -71,10 +72,80 @@ To rank common errors in failed runs, for example:
 maxq-agent lab query '{"filter":{"field":["status","eq","Failed"]},"compare":{"field":["status","eq","Succeeded"]},"top_errors":true,"group":"step.failure","limit":5}'
 ```
 
-`maxq-agent` and local MCP with `MAXQ_ALL_TOOLS=1` read recorded and imported runs, including text stored only as
-UTF-8 byte tokens. Token-batch runs are counted by `query` with IDs, but `search` returns no hits and `replay` answers
-`not_found`; open them with the Python SDK (`client.s3_rebuild(prefix, run_id)`). `fork` creates a `Running` child and
-needs explicit confirmation; finish it with the Python SDK. For the route map, see the bundled skill.
+`top_errors` only lists an error line seen in at least `error_min_runs` runs (default 3); if fewer runs match, lower it to 1. `search` covers recorded and imported runs; token-batch runs are absent, and an empty final page on a non-empty namespace returns `status_counts` (including `no_status` when present) and a note. `query` with `group: "status"` reports `no_status` separately. `query` accepts `decode: "utf8-bytes"` for runs whose token IDs are UTF-8 bytes, so `text`, `context`, `top_errors` and `missing_text_steps` cover them.
+
+## Token-batch and prompt inputs
+
+Token-batch (MQIN) runs store only step roles and token IDs: no messages, tool calls, timestamps, model or recorded
+outcome. Their status is `Unknown` (neither `Failed` nor `Succeeded`). `replay` opens them:
+
+```sh
+maxq-agent env replay '{"run":"RUN_ID","decode":"utf8-bytes"}'
+maxq-agent env replay '{"run":"RUN_ID","step":1,"decode":"utf8-bytes","tokens":true,"token_start":0,"token_limit":200}'
+maxq-agent env replay '{"run":"RUN_ID","failed_only":true,"decode":"utf8-bytes"}'
+```
+
+`decode: "utf8-bytes"` decodes token IDs below 256 as UTF-8 bytes (`text_source: "utf8-bytes"`, or `text_error` for
+invalid UTF-8; IDs >= 256 fail with `cannot_decode`). It is for UTF-8-byte token runs, not subword tokenizers. With
+`step`, `tokens: true` pages raw IDs with `token_start` and `token_limit`, returning `tokens_truncated` when the
+page is short of the step and `next_token_start` while more remain. `failed_only` on token-batch runs has no structured failures: with `decode` it
+shows steps whose decoded text matches error patterns plus the final step (`derived_errors`, `derived_error: true`,
+`hint`); without `decode` it shows only the final step.
+
+`prompt_before` rebuilds the input before one zero-based engine step k (`0..step_count`, same indexing as `replay`):
+
+```sh
+maxq-agent env prompt_before '{"run":"RUN_ID","step":2}'
+maxq-agent env prompt_before '{"run":"RUN_ID","step":2,"message_offset":0,"message_limit":20,"max_chars":4000,"tokens":true,"token_offset":0,"token_limit":1000}'
+```
+
+Chat recordings return the recorded messages before the step and their concatenated recorded step tokens
+(`token_provenance: "recorded_step_ids"`). ATIF runs map to the one-based `atif_step_id` and return the rebuilt prompt
+(replay outlines include `atif_step_id` and `atif_step_count`). Plain engine recordings reconstruct roles and
+best-effort text, preserve recorded tool calls as `tool_calls: [{name, call_id}]`, and mark steps without recorded
+text with `content: null` and `content_recorded: false` plus a note. Token-batch runs answer `token_batch_run` and
+point to `replay`.
+
+`model_input` takes a one-based ATIF step and pages prompts with `message_offset`, `message_limit`, `max_chars`
+(`content_truncated`/`reasoning_truncated`), and with `tokens: true` `token_offset`/`token_limit`, returning
+`messages_total`/`next_message_offset` and `prompt_token_count`/`next_token_offset`. On a run without an ATIF
+document it returns `not_atif` and points to `prompt_before`.
+
+## Branch and finish a run
+
+Write operations need a write profile and only edit recorded runs. They take no reward input: append records steps
+and an optional status; finish records `status` (`Succeeded`, `Failed` or `Cancelled`) and optional ATIF
+`final_metrics`. Imported and token-batch runs are read-only here.
+
+Engine runs fork at a zero-based `step` (inclusive), append engine steps, and finish with a status. With a write profile
+named `work`:
+
+```sh
+maxq-agent work fork '{"run":"RUN_ID","step":2,"confirm":true}'
+maxq-agent work append '{"run":"CHILD_RUN_ID","steps":[{"role":"Assistant","text":"fixed"}]}'
+maxq-agent work finish '{"run":"CHILD_RUN_ID","status":"Succeeded"}'
+```
+
+Engine steps take `{message}` (a chat message object encoded as JSON bytes), `{role, text}` (UTF-8 bytes on a
+byte-tokenizer run), or `{role, tokens}` (raw token IDs). ATIF runs use `atif_step`, `atif_steps` and optional
+`final_metrics`:
+
+```sh
+maxq-agent work fork '{"run":"ATIF_RUN_ID","atif_step":1,"confirm":true}'
+maxq-agent work append '{"run":"CHILD_RUN_ID","atif_steps":[{"source":"agent","message":"fixed"}]}'
+maxq-agent work finish '{"run":"CHILD_RUN_ID","status":"Succeeded"}'
+```
+
+`fork` needs explicit user confirmation at that exact run and step and rejects calls without `confirm: true`; it
+returns the child run. ATIF `atif_step` is the number of one-based ATIF steps kept (0 keeps none); `child_session_id`
+defaults to a fresh UUID and must differ from the parent session. ATIF forks start from the parent ATIF document
+with a new session, keep the logged-ID setting, drop `final_metrics`, and return `session_id` and `atif_step_count`. `append`
+takes exactly one of `steps` or `atif_steps` (ATIF steps get the next contiguous `step_id`; metrics token IDs require
+a logged-ID run) and an optional `status` to close in the same write. `finish` returns a finished run unchanged when
+the status matches and `final_metrics` is omitted (on ATIF, equal `final_metrics` also returns unchanged); another
+change returns `already_finished`. `append` returns `run_closed` for a finished run and `unknown_outcome_run` for one
+closed without an outcome; `finish` also returns `unknown_outcome_run` for the latter. Imported runs and token-batch
+runs are read-only here, and `final_metrics` on a Running engine run returns `not_atif`.
 
 ## Persistent memory
 
@@ -141,6 +212,12 @@ Add the line for your shell to its startup file. In Zsh, load completion after `
 
 ## Errors
 
-Read `hint` for the recovery step. Transient read failures set `retryable` to `true`. Never retry `fork` automatically.
-If a fork outcome is uncertain, check for the child run ID first and reuse the same `child_run_id` for any manual
-retry.
+Read `hint` and `next` for the recovery step. Transient read failures set `retryable` to `true`; a broken or empty
+read answer can be retried after checking. Treat a lost write answer as uncertain:
+
+- **append**: check the run step count with `replay` before retrying. If the new steps are there, do not append again;
+  otherwise retry with the same arguments.
+- **finish**: check the run status with `replay` before retrying. If it already shows the intended final status, do
+  not retry; otherwise retry with the same arguments.
+- **fork**: never retry automatically with a new ID. Reuse the same `child_run_id` (engine) or `child_session_id`
+  (ATIF), or search by `parent_run_id` first.
