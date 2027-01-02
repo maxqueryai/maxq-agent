@@ -194,6 +194,29 @@ function stepText({ tokens, attributes }, tokenizer) {
     ? Buffer.from(tokens).toString('utf8') : extractChatAttrText(attributes);
 }
 
+// Failure markers recorded on the message (chat JSON or step attributes), the same fields the query index reads.
+function recordedFailure(step) {
+  const attrs = step?.attributes;
+  if (!attrs || typeof attrs !== 'object') return false;
+  let message = null;
+  if (typeof attrs['maxq.chat.message'] === 'string' && attrs['maxq.chat.message'].trim()) {
+    try {
+      const parsed = JSON.parse(attrs['maxq.chat.message']);
+      if (parsed && typeof parsed === 'object') message = parsed;
+    } catch {}
+  }
+  for (const source of [message, attrs]) {
+    if (!source) continue;
+    const code = source.exit_code ?? source.exitCode;
+    const exit = code === undefined || code === null ? null : Number(code);
+    const error = source.error;
+    const hasError = error !== undefined && error !== null && error !== false && error !== '';
+    if (hasError || source.is_error === true || source.isError === true || (Number.isFinite(exit) && exit !== 0))
+      return true;
+  }
+  return false;
+}
+
 const utf8Strict = new TextDecoder('utf-8', { fatal: true });
 const utf8Loose = new TextDecoder('utf-8');
 const allBytes = list => Array.isArray(list) && list.every(t => Number.isInteger(t) && t >= 0 && t <= 255);
@@ -1218,7 +1241,9 @@ export function operations(config) {
           return view;
         });
         if (step === undefined) {
-          const isFailed = v => {
+          const recordedFailures = data.steps.map(recordedFailure);
+          const isFailed = (v, i) => {
+            if (recordedFailures[i]) return true;
             if (v.tool_calls.some(t => (t.exit_code != null && t.exit_code !== 0) || t.is_error === true)) return true;
             if (v.attributes?.exit_code == null) return false;
             const code = Number(v.attributes.exit_code);
@@ -1229,7 +1254,7 @@ export function operations(config) {
           const derivedErrorLines = new Map();
           const priority = new Set(); // Failed steps, their results, and derived errors.
           views.forEach((v, i) => {
-            if (!isFailed(v)) return;
+            if (!isFailed(v, i)) return;
             failedIndices.add(i);
             do priority.add(i); while (views[++i]?.role === 'ToolResult');
           });

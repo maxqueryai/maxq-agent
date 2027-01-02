@@ -119,6 +119,43 @@ test('MCP and CLI share persistent memory across sessions', { skip }, async t =>
   assert.equal(cli(env, 'env', 'schema').json.list !== undefined, true);
 });
 
+test('recall matches mixed case and Unicode and ranks beyond 200 memories', { skip }, async t => {
+  const server = await startServer(t);
+  const env = { MAXQ_URL: server.url, MAXQ_API_KEY: server.key, MAXQ_NAMESPACE: 'memory/recall', MAXQ_MODE: 'write' };
+  const { client, call } = await mcp(env);
+  t.after(() => client.close());
+  const gh = await call('remember', {
+    content: 'GitHub Actions billing blocked CI; タイムゾーン is Asia/Tokyo.',
+    kind: 'observation', subject: 'test.i18n', tags: ['i18n'],
+  });
+  assert.equal(gh.error, false, JSON.stringify(gh.data));
+  const ts = await call('remember', {
+    content: 'TypeScript types for the fleet.', kind: 'observation', subject: 'test.ts', tags: ['i18n'],
+  });
+  assert.equal(ts.error, false, JSON.stringify(ts.data));
+
+  const lower = await call('recall', { query: 'github' });
+  assert.deepEqual(lower.data.memories.map(m => m.id), [gh.data.id]);
+  const upper = await call('recall', { query: 'TYPESCRIPT' });
+  assert.deepEqual(upper.data.memories.map(m => m.id), [ts.data.id]);
+  const jp = await call('recall', { query: 'タイムゾーン' });
+  assert.deepEqual(jp.data.memories.map(m => m.id), [gh.data.id]);
+  const cold = await call('recall', { query: 'タイムゾーン', cold: true });
+  assert.deepEqual(cold.data.memories.map(m => m.id), [gh.data.id]);
+  const stop = await call('recall', { query: 'what is it' });
+  assert.equal(stop.data.count, 0);
+
+  for (let i = 0; i < 201; i++) {
+    const saved = await call('remember', {
+      content: `Pool entry ${i} for scheduling work.`, kind: 'observation', subject: `pool.${i}`, tags: ['pool'],
+    });
+    assert.equal(saved.error, false, JSON.stringify(saved.data));
+  }
+  const deep = await call('recall', { query: 'pool entry 200' });
+  assert.equal(deep.data.count > 0, true);
+  assert.equal(deep.data.memories[0].subject, 'pool.200');
+});
+
 test('memory tools follow read and write profiles', { skip }, async t => {
   const server = await startServer(t);
   const readEnv = { MAXQ_URL: server.url, MAXQ_API_KEY: server.key, MAXQ_NAMESPACE: 'memory/read', MAXQ_MODE: 'read' };
