@@ -249,10 +249,10 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       }),
     );
   }
-  const annotations = write => (
-    { readOnlyHint: !write, destructiveHint: false, idempotentHint: !write, openWorldHint: false });
-  const shown = ({ title, description, write }) => ({
-    title, description: (config.namespace ? `[ns:${config.namespace}] ` : '') + description, annotations: annotations(write),
+  const annotations = ({ write = false, destructive = false } = {}) => (
+    { readOnlyHint: !write, destructiveHint: destructive, idempotentHint: !write, openWorldHint: false });
+  const shown = ({ title, description, write, destructive }) => ({
+    title, description: (config.namespace ? `[ns:${config.namespace}] ` : '') + description, annotations: annotations({ write, destructive }),
   });
   const older = {}, latest = new Map();
   for (const [name, tool] of Object.entries(tools)) {

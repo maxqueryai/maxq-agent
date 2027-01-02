@@ -50,9 +50,11 @@ Some servers describe read-only tools of their own, among them `sql`. They repla
 
 | Profile | Tools with other servers |
 | --- | --- |
-| Read | `stats`, `search`, `query`, `replay`, `model_input` |
-| Write | All read tools plus `fork` |
+| Read | `stats`, `search`, `query`, `replay`, `model_input`, `recall`, `list` |
+| Write | All read tools plus `fork`, `remember`, `forget` |
 | Audit | `usage`, `audit` |
+
+Memory tools (`remember`, `recall`, `forget`, `list`) store durable agent memories as trace runs in dataset `memory` and work with every read or write profile (`remember` and `forget` need a write profile). `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions.
 
 Profiles store keys in plaintext in `~/.config/maxq` with owner-only permissions (`0600`) on Unix. Rotate a key with `maxq-mcp lab renew`. See [agent.md](https://app.maxquery.dev/agent.md) for environment-based credentials and audit setup.
 

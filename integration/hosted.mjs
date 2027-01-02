@@ -170,7 +170,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     return response.structuredContent;
   };
   const exposed = (await projectClient.listTools()).tools;
-  assert.deepEqual(exposed.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'usage']);
+  assert.deepEqual(exposed.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list', 'usage']);
   assert.ok(exposed.every(t => t.annotations.readOnlyHint && t.inputSchema.properties.namespace));
   assert.equal((await project('stats')).namespace_count, 0);
   assert.equal((await b.request('/namespaces', { namespace: 'first' })).status, 303);
@@ -265,7 +265,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     }));
     t.after(() => client.close());
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before']);
+    assert.deepEqual(tools.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list']);
     assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
     assert.ok(tools.every(tool => !tool.inputSchema.properties.namespace));
     const call = async (name, args = {}) => {

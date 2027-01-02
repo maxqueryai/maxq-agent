@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 // Every request below waits for its turn.
 import { asWrite, fetchInTurn as fetch, forOthers } from './burst.mjs';
+import { memoryTools } from './memory.mjs';
 import {
   atifHasIds, atifMapFromSteps, byteTokenizer, chatMessageStep, decodeMqtv, engineTextStep, projectAtifSteps,
   serializeAtif, stableAtifRunId, validateAtifDocument, validateAtifStep,
@@ -92,12 +93,12 @@ export const readBytes = async (response, slot) => slot?.readBytes
   : new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
 
 // Sends one request and returns the response, whatever its status.
-export async function send(config, path, { query, body, uncertain, accept, seconds = 90 } = {}) {
+export async function send(config, path, { query, body, uncertain, accept, seconds = 90, method } = {}) {
   const slot = config.reads?.();
   if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   return fetch(config.url + '/v1/' + path + search, {
-    method: body ? 'POST' : 'GET',
+    method: method || (body ? 'POST' : 'GET'),
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json', ...(accept ? { accept } : {}) },
     body: JSON.stringify(body), redirect: 'error', park: slot?.park, seconds,
   }).catch(error => {
@@ -1451,6 +1452,7 @@ export function operations(config) {
       },
     ),
   };
+  if (config.mode === 'read') Object.assign(tools, memoryTools(config, api, tool, fail, ['recall', 'list']));
   if (config.mode === 'write') {
     const stepInput = z.strictObject({
       message: z.looseObject({ role: z.string().min(1) }).optional().describe('Chat message object ({role, content, tool_calls?, reasoning_content?}); encoded as chat JSON bytes for byte tokenizers.'),
@@ -1647,6 +1649,7 @@ export function operations(config) {
       },
       true,
     );
+    Object.assign(tools, memoryTools(config, api, tool, fail, ['remember', 'recall', 'forget', 'list']));
   }
   return tools;
 }
