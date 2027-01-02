@@ -1028,3 +1028,21 @@ test('AX dogfood regressions: hosted resource read, ToolResult pairing, high-fai
   assert.equal('maxq.chat.message' in singleStep.structuredContent.step.attributes, false);
   assert.equal(singleStep.structuredContent.step.attributes.extra, 'ok');
 });
+
+test('public HTTPS OAuth callbacks are accepted by default while private or non-HTTPS remote hosts are rejected', async t => {
+  const h = await hostedServer(t);
+  for (const uri of ['https://capy.ai/web/callbacks/mcp', 'https://app.newclient.dev/oauth/callback']) {
+    const res = await h.register('198.51.100.1', { redirect_uris: [uri] });
+    assert.equal(res.status, 201);
+  }
+  for (const bad of [
+    'https://169.254.169.254/callback',
+    'https://10.0.0.1/callback',
+    'https://127.0.0.1/callback',
+    'https://localhost/callback',
+    'http://capy.ai/web/callbacks/mcp',
+  ]) {
+    const res = await h.register('198.51.100.2', { redirect_uris: [bad] });
+    assert.equal(res.status, 400);
+  }
+});

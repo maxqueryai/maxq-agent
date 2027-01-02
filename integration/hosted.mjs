@@ -102,7 +102,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   const register = metadata => fetch(origin + '/register', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(metadata),
   });
-  for (const redirect of ['https://other.example.invalid/callback', 'http://localhost.example.invalid/cb'])
+  for (const redirect of ['https://169.254.169.254/callback', 'https://127.0.0.1/cb', 'http://localhost.example.invalid/cb'])
     assert.equal((await register({ redirect_uris: [redirect] })).status, 400);
   // Non-array DCR metadata must fail with 400 invalid_client_metadata, never 500 TypeError.
   for (const bad of [{ redirect_uris: 'x' }, { redirect_uris: ['http://127.0.0.1/cb'], grant_types: 'authorization_code' },
