@@ -50,7 +50,7 @@ Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKIL
 | Write | `stats`, `search`, `query`, `replay`, `model_input`, `recall`, `list`, `fork`, `remember`, `forget` |
 | Audit | `usage`, `audit` |
 
-Memory tools (`remember`, `recall`, `forget`, `list`) store durable agent memories as trace runs in dataset `memory` with any read or write profile (`remember` and `forget` need write). `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions.
+Memory tools (`remember`, `recall`, `forget`, `list`) store durable agent memories as trace runs in dataset `memory` with any read or write profile (`remember` and `forget` need write). `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs.
 
 Servers with `--trace-segments` describe read-only `schema`/`sql`/`explain`/`read` tools; they replace these read tools unless `MAXQ_ALL_TOOLS=1`, and omit token-batch runs and byte-only text. `replay` decodes recorded/imported UTF-8 byte-token text. Token-batch runs are counted by `query` with IDs, but `search` has no hits and `replay` says `not_found`; open them with Python `client.s3_rebuild(prefix, run_id)`. `fork` creates a `Running` engine child (not ATIF) after confirmation; finish with Python `AgentSession.resume` + `finish`; ATIF uses `fork_atif_from_step`.
 
