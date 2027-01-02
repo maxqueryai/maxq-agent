@@ -128,8 +128,8 @@ export function refused(status, text, uncertain) {
     retryable: !uncertain && [408, 429, 500, 502, 503, 504].includes(status) });
 }
 
-// Run IDs and nanosecond timestamps stay exact beyond the JS safe integer range. Scanning for the numbers
-// that need their source text is six times faster than a JSON.parse reviver over the whole reply.
+// Run IDs and nanosecond timestamps stay exact beyond the JS safe integer range. Scanning for the number
+// tokens that need their source text is faster than a JSON.parse reviver, most on replies full of tokens.
 export function parseExact(text) {
   const n = text.length;
   let out = '';
@@ -164,12 +164,28 @@ export function parseExact(text) {
     if (ch === 125 || ch === 93 || ch === 44 || ch === 58) { if (ch === 44) key = null; i++; continue; }
     if (ch === 32 || ch === 10 || ch === 13 || ch === 9) { i++; continue; }
     if (ch === 45 || (ch >= 48 && ch <= 57)) {
-      // Quote the number token only when the reviver would have returned its source text.
-      const start = i++;
-      while (i < n) {
-        const c = text.charCodeAt(i);
-        if ((c >= 48 && c <= 57) || c === 46 || c === 101 || c === 69 || c === 43 || c === 45) i++;
-        else break;
+      // Read one JSON number token. Anything else stays for JSON.parse to refuse.
+      const start = i, digit = c => c >= 48 && c <= 57;
+      if (ch === 45) i++;
+      const first = text.charCodeAt(i);
+      if (first === 48) i++;
+      else if (first >= 49 && first <= 57) {
+        i++;
+        while (i < n && digit(text.charCodeAt(i))) i++;
+      } else { key = null; continue; }
+      if (text.charCodeAt(i) === 46) {
+        let j = i + 1;
+        while (j < n && digit(text.charCodeAt(j))) j++;
+        if (j > i + 1) i = j;
+      }
+      const exp = text.charCodeAt(i);
+      if (exp === 101 || exp === 69) {
+        let j = i + 1;
+        const sign = text.charCodeAt(j);
+        if (sign === 43 || sign === 45) j++;
+        const digits = j;
+        while (j < n && digit(text.charCodeAt(j))) j++;
+        if (j > digits) i = j;
       }
       const token = text.slice(start, i);
       const name = key;

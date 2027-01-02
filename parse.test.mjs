@@ -26,8 +26,9 @@ test('exact numbers keep their source text and everything else parses as JSON', 
   assert.equal(parseExact('{"x":1.0}').x, 1);
   assert.equal(parseExact('{"x":-0}').x, -0);
   assert.equal(parseExact('{"text":"9007199254740993 run_id 1e20"}').text, '9007199254740993 run_id 1e20');
-  assert.throws(() => parseExact('{'), SyntaxError);
-  assert.throws(() => parseExact('{"a":1,}'), SyntaxError);
+  for (const bad of ['{', '{"a":1,}', '{"run_id":1-2}', '{"run_id":01}', '{"run_id":12345678901234567890.}',
+    '{"run_id":1e}', '{"run_id":1e+}', '{"run_id":-}', '{"a":.5}', '{"run_id":truex}'])
+    assert.throws(() => parseExact(bad), SyntaxError, bad);
 });
 
 test('fuzzed JSON matches the reviver on every case', () => {
