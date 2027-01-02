@@ -441,7 +441,7 @@ test('MCP sanitizes trace control characters at every depth and in error text', 
   assert.equal(step.error, false, JSON.stringify(step.data));
   const text = JSON.stringify(step.data);
   assert.ok(!text.includes('\u202e') && !text.includes('\\u001b'), text);
-  assert.ok(text.includes('[value nested too deeply]'), text);
+  assert.ok(text.includes('[deep]'), text);
   const failed = await call('search', { status: 'Failed' });
   assert.equal(failed.error, true);
   const detail = JSON.stringify(failed.data);
