@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, statSync,
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { listTools, preparing, toolNames } from './ask.mjs';
-import { failure, operations, settings, targetSettings } from './operations.mjs';
+import { failure, operations, sanitizeValue, settings, targetSettings } from './operations.mjs';
 
 let executable = 'maxq-agent';
 export const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -85,7 +85,7 @@ async function renew(profile) {
   return { profile, renewed: true };
 }
 
-async function connect(args, entry, help) {
+async function connect(args, entry, help, { memory = true } = {}) {
   const register = entry && args.at(-1) === 'codex' && args.length === (args[2] === 'audit' ? 4 : 5);
   if (register) args.pop();
   const [profile, url, mode, namespace] = args;
@@ -101,7 +101,7 @@ async function connect(args, entry, help) {
   } else {
     config = await credential(target);
   }
-  const tools = operations(config);
+  const tools = operations(config, { memory });
   try {
     await (tools.stats || tools.usage).call({});
   } catch (error) {
@@ -137,7 +137,7 @@ export function open(profile) {
   return { config, reload };
 }
 
-export async function run(name, invoke, callback, entry, extra = {}, discover) {
+export async function run(name, invoke, callback, entry, extra = {}, discover, options = {}) {
   executable = name;
   const help = {
     connect: name + ' connect <profile> <origin> <read|write|audit> [corpus]' + (entry ? ' [codex]' : ''),
@@ -146,27 +146,31 @@ export async function run(name, invoke, callback, entry, extra = {}, discover) {
     environment,
     ...extra, version,
   };
-  async function main([profile, command, ...args]) {
+  async function main([profile, command, ...args], raw) {
     if (!profile || ['help', '--help', '-h'].includes(profile)) return help;
     if (['version', '--version', '-v'].includes(profile)) return { version };
     if (discover) {
-      const local = discover(profile, command, args);
+      const local = discover(profile, command, args, raw);
       if (local !== null) return local;
     }
     if (profile.startsWith('-')) throw usage('Unknown option. Run ' + name + ' help.');
-    if (profile === 'connect') return connect([command, ...args], entry, help);
+    if (profile === 'connect') return connect([command, ...args], entry, help, options);
     if (command === 'renew') {
       if (args.length || profile === 'env') throw new Error(help.renew);
       return renew(profile);
     }
     const { config, reload } = open(profile);
-    return callback(config, command, args, help, reload);
+    return callback(config, command, args, help, reload, raw);
   }
+  const argv = process.argv.slice(2);
+  const raw = argv.includes('--raw');
+  const words = raw ? argv.filter(arg => arg !== '--raw') : argv;
   try {
-    const result = await main(process.argv.slice(2));
-    if (result !== undefined) console.log(JSON.stringify(result));
+    const result = await main(words, raw);
+    if (result !== undefined) console.log(JSON.stringify(raw ? result : sanitizeValue(result)));
   } catch (error) {
-    console.error(JSON.stringify(failure(error, error?.validFields)));
+    const problem = failure(error, error?.validFields);
+    console.error(JSON.stringify(raw ? problem : sanitizeValue(problem)));
     process.exitCode = 1;
   }
 }
