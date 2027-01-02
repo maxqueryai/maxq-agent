@@ -40,7 +40,7 @@ const fromLocalProxy = (address, hop) => hop === 0 && (address === '::1' || /^(:
 const perIp = (limit, message) => rateLimit({ windowMs: 60000, limit, standardHeaders: true, legacyHeaders: false, message });
 const throttled = { error: 'temporarily_unavailable', error_description: 'Too many requests. Retry in a minute.' };
 
-// Official HTTPS OAuth callback URIs for hosted/desktop MCP clients.
+// Official HTTPS OAuth callback URIs for hosted/desktop MCP clients. Production allows only these: deploy/maxq-mcp.service.
 export const DEFAULT_HTTPS_REDIRECTS = [
   'https://antigravity.google/oauth-callback',
   'https://antigravity.google.com/oauth/callback',
@@ -132,6 +132,8 @@ export function createHosted(options) {
     token_endpoint_auth_methods_supported: ['none'],
     revocation_endpoint_auth_methods_supported: ['none'],
     scopes_supported: [scope],
+    // Every redirect carries iss (RFC 9207). Without this field ChatGPT uses a callback address of its own for each connection.
+    authorization_response_iss_parameter_supported: true,
   };
   const resourceMetadata = buildOAuthProtectedResourceMetadata({
     resourceServerUrl: resource,
@@ -242,7 +244,7 @@ export function createHosted(options) {
     if (!client) return res.status(400).json({ error: 'invalid_client',
       error_description: 'Unknown or expired client_id. Clear the saved MaxQ sign-in in your MCP client and connect again.' });
     const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
-    if (!redirectMatches(client.redirect_uris, redirectUri)) {
+    if (!redirectMatches(client.redirect_uris, redirectUri) || !provider.allows(redirectUri)) {
       return res.status(400).json({ error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
     }
     const failRedirect = (code, desc) => {
@@ -375,15 +377,23 @@ export function createHosted(options) {
   return { app, bridge, close };
 }
 
+export const redirectsFrom = env => (env.MAXQ_MCP_REDIRECTS || '').split(',').map(uri => uri.trim()).filter(Boolean);
+
+export const OPEN_REDIRECTS = 'WARNING: MAXQ_MCP_REDIRECTS is not set, so any public HTTPS address can register as an OAuth callback ' +
+  'and receive a login that a user approves. Set it to a comma-separated list of the callbacks you trust. ' +
+  'deploy/maxq-mcp.service has those of the supported clients.';
+
 if (import.meta.main) {
   process.umask(0o077);
   const env = process.env;
   const socket = env.MAXQ_MCP_SOCKET;
+  const redirects = redirectsFrom(env);
+  if (!redirects.length) console.warn(OPEN_REDIRECTS);
   const service = createHosted({
     origin: env.MAXQ_MCP_ORIGIN,
     dashboard: env.BASE_URL,
     api: env.MAXQ_URL,
-    redirects: (env.MAXQ_MCP_REDIRECTS || '').split(',').filter(Boolean),
+    redirects,
     database: env.MAXQ_MCP_DB,
     encryptionKey: readFileSync(join(env.CREDENTIALS_DIRECTORY, 'grant-key')),
     posthogToken: env.POSTHOG_PROJECT_TOKEN,

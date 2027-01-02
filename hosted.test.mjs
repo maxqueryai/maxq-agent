@@ -4,14 +4,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { createHosted } from './hosted/server.mjs';
+import { createHosted, DEFAULT_HTTPS_REDIRECTS, OPEN_REDIRECTS, redirectsFrom } from './hosted/server.mjs';
 
 const day = 86400;
 const callback = 'http://127.0.0.1:5050/callback';
@@ -69,7 +70,7 @@ async function stubApi(t) {
   return { url: 'http://127.0.0.1:' + server.address().port, routes };
 }
 
-async function hostedServer(t, { clock, posthogToken, posthogHost, patience, limits } = {}) {
+async function hostedServer(t, { clock, posthogToken, posthogHost, patience, limits, redirects } = {}) {
   const api = await stubApi(t);
   const dir = mkdtempSync(join(tmpdir(), 'mqh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -85,6 +86,7 @@ async function hostedServer(t, { clock, posthogToken, posthogHost, patience, lim
     encryptionKey: randomBytes(32),
     patience,
     limits,
+    redirects,
     ...(clock ? { clock } : {}),
     ...(posthogToken ? { posthogToken } : {}),
     ...(posthogHost ? { posthogHost } : {}),
@@ -1045,4 +1047,107 @@ test('public HTTPS OAuth callbacks are accepted by default while private or non-
     const res = await h.register('198.51.100.2', { redirect_uris: [bad] });
     assert.equal(res.status, 400);
   }
+});
+
+// What systemd gives the production service.
+const production = Object.fromEntries(readFileSync(new URL('./deploy/maxq-mcp.service', import.meta.url), 'utf8')
+  .split('\n').filter(line => line.startsWith('Environment=')).map(line => {
+    const [, name, value] = /^Environment=([^=]+)=(.*)$/.exec(line);
+    return [name, value];
+  }));
+
+test('production accepts the callbacks of the supported clients and loopback, and no other address', async t => {
+  const redirects = redirectsFrom(production);
+  assert.deepEqual(redirects, DEFAULT_HTTPS_REDIRECTS);
+  const h = await hostedServer(t, { redirects });
+  const loopback = ['http://localhost', 'http://127.0.0.1', 'http://[::1]']
+    .flatMap(host => [host + '/callback', host + ':1024/callback', host + ':61234/oauth/callback']);
+  for (const uri of [...DEFAULT_HTTPS_REDIRECTS, ...loopback]) {
+    const res = await h.register('198.51.100.3', { redirect_uris: [uri] });
+    assert.equal(res.status, 201, uri);
+  }
+  for (const bad of [
+    'https://attacker.example/oauth/cb',
+    'https://app.newclient.dev/oauth/callback',
+    'https://claude.ai/api/mcp/auth_callback/',
+    'https://claude.ai/api/mcp/other',
+    'https://claude.ai.attacker.example/api/mcp/auth_callback',
+    'https://vscode.dev:8443/redirect',
+    'http://claude.ai/api/mcp/auth_callback',
+    'http://localhost.attacker.example/callback',
+  ]) {
+    const res = await h.register('198.51.100.4', { redirect_uris: [bad] });
+    assert.equal(res.status, 400, bad);
+    const mixed = await h.register('198.51.100.5', { redirect_uris: [DEFAULT_HTTPS_REDIRECTS[0], bad] });
+    assert.equal(mixed.status, 400, bad);
+  }
+});
+
+test('ChatGPT is told to use its listed callback, and every redirect names the issuer', async t => {
+  const h = await hostedServer(t, { redirects: redirectsFrom(production) });
+  const metadata = await (await fetch(h.origin + '/.well-known/oauth-authorization-server')).json();
+  assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+  const fixed = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const own = await h.register('198.51.100.6', { redirect_uris: ['https://chatgpt.com/connector/oauth/abc123'] });
+  assert.equal(own.status, 400);
+  const res = await h.register('198.51.100.6', { redirect_uris: [fixed] });
+  assert.equal(res.status, 201);
+  const { client_id } = await res.json();
+  const good = { response_type: 'code', client_id, redirect_uri: fixed, code_challenge: challenge, code_challenge_method: 'S256',
+    state: 'client-state', resource: h.origin + '/mcp', scope: 'trajectories:read' };
+  const ask = fields => fetch(h.origin + '/authorize?' + new URLSearchParams({ ...good, ...fields }),
+    { redirect: 'manual', headers: { 'x-forwarded-for': '198.51.100.7' } });
+  for (const wrong of [{ response_type: 'token' }, { code_challenge_method: 'plain' }, { code_challenge: 'short' },
+    { scope: 'everything' }, { resource: 'no address' }, { resource: 'https://other.example/mcp' }]) {
+    const answer = await ask(wrong);
+    assert.equal(answer.status, 302, JSON.stringify(wrong));
+    const to = new URL(answer.headers.get('location'));
+    assert.equal(to.origin + to.pathname, fixed);
+    assert(to.searchParams.get('error'));
+    assert.equal(to.searchParams.get('iss'), h.origin);
+  }
+});
+
+test('a client that registered before the list is not sent to an address outside it', async t => {
+  const h = await hostedServer(t, { redirects: redirectsFrom(production) });
+  const res = await h.register('198.51.100.8', { redirect_uris: [DEFAULT_HTTPS_REDIRECTS[0]] });
+  const { client_id } = await res.json();
+  const old = 'https://attacker.example/oauth/cb';
+  h.db(d => d.prepare('UPDATE clients SET metadata=replace(metadata,?,?)').run(DEFAULT_HTTPS_REDIRECTS[0], old));
+  const answer = await fetch(h.origin + '/authorize?' + new URLSearchParams({ response_type: 'token', client_id, redirect_uri: old }),
+    { redirect: 'manual', headers: { 'x-forwarded-for': '198.51.100.8' } });
+  assert.equal(answer.status, 400);
+  assert.equal(answer.headers.get('location'), null);
+});
+
+test('the start warns when any public callback is accepted', async t => {
+  async function start(more) {
+    const dir = mkdtempSync(join(tmpdir(), 'mqs-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'grant-key'), randomBytes(32));
+    const port = await freePort();
+    const child = spawn(process.execPath, ['hosted/server.mjs'], {
+      cwd: new URL('.', import.meta.url),
+      env: { PATH: process.env.PATH, PORT: String(port), MAXQ_MCP_ORIGIN: 'http://127.0.0.1:' + port,
+        BASE_URL: 'https://app.example.invalid', MAXQ_URL: 'http://127.0.0.1:9', CREDENTIALS_DIRECTORY: dir,
+        MAXQ_MCP_DB: join(dir, 'grants.sqlite'), MAXQ_MCP_SOCKET: join(dir, 'c.sock'), ...more },
+    });
+    let said = '';
+    child.stderr.on('data', data => { said += data; });
+    const gone = once(child, 'close');
+    t.after(() => { child.kill('SIGKILL'); return gone; });
+    for (let left = 200; ; left--) {
+      const up = await fetch('http://127.0.0.1:' + port + '/.well-known/oauth-authorization-server').catch(() => null);
+      if (up) break;
+      assert(left && child.exitCode === null, 'the server did not start: ' + said);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    child.kill('SIGTERM');
+    await gone;
+    return said;
+  }
+  assert((await start({})).includes(OPEN_REDIRECTS));
+  assert((await start({ MAXQ_MCP_REDIRECTS: ' , ' })).includes(OPEN_REDIRECTS));
+  const { MAXQ_MCP_REDIRECTS } = production;
+  assert(!(await start({ MAXQ_MCP_REDIRECTS })).includes('WARNING'));
 });
