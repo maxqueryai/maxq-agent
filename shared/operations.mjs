@@ -68,8 +68,30 @@ const requestIdField = z.string().refine(value => {
 }, 'Use 1 to 128 UTF-8 bytes.').describe('Request ID for a safe retry (generated if omitted); reuse it with the same content.');
 const writeUncertain = (what, requestId) =>
   `${what} outcome unknown. Send the same call again with request_id "${requestId}" and the same content; the server stores it once. Use a new request_id for a different change.`;
-const hasRequestMark = (steps, requestId) =>
-  steps.some(step => step?.attributes?.['maxq.request']?.id === requestId);
+const hasRequestMark = (steps, requestId, runId) =>
+  steps.some(step => {
+    const mark = step?.attributes?.['maxq.request'];
+    return mark?.id === requestId && mark?.run === runId;
+  });
+const requestIdSupport = new Map();
+const requestIdProbes = new Map();
+const unknownRequestId = error => (error?.status === 400 || error?.status === 422) &&
+  /unknown field\s+[`'"]?request_id[`'"]?\b/i.test(error?.detail || error?.message || '');
+const rememberRequestIdSupport = (url, value) => {
+  if (requestIdSupport.size > 999) requestIdSupport.clear();
+  requestIdSupport.set(url, value);
+};
+const withRequestIdProbe = async (url, work) => {
+  const previous = requestIdProbes.get(url);
+  let release;
+  const mine = new Promise(resolve => { release = resolve; });
+  requestIdProbes.set(url, mine);
+  if (previous) await previous;
+  try { return await work(); } finally {
+    release();
+    if (requestIdProbes.get(url) === mine) requestIdProbes.delete(url);
+  }
+};
 const hints = {
   400: 'Check input fields against the tool schema.',
   401: 'Key expired, revoked or invalid. Run PROFILE renew with the installed MaxQ command for a saved profile, or replace MAXQ_API_KEY and restart MCP.',
@@ -821,6 +843,34 @@ const everywhere = (config, ask) => async args => {
 export function operations(config) {
   const api = (path, options) => request(config, path, options);
   const prefix = config.namespace;
+  const writeRecord = async (body, { requestId, what, fallback = true }) => {
+    const ask = withId => asWrite(() => api('s3/record', {
+      query: { prefix },
+      body: withId ? { ...body, request_id: requestId } : body,
+      uncertain: withId ? writeUncertain(what, requestId)
+        : what === 'Append'
+          ? 'Append outcome unknown. Check the run step count with replay before retrying; if the new steps are there, do not append again. Otherwise retry with the same arguments.'
+          : 'Finish outcome unknown. Check the run status with replay before retrying; if it already shows the intended final status, do not retry. Otherwise retry with the same arguments.',
+    }));
+    const supported = requestIdSupport.get(config.url);
+    if (supported === true) return ask(true);
+    if (supported === false) return ask(false);
+    return withRequestIdProbe(config.url, async () => {
+      const known = requestIdSupport.get(config.url);
+      if (known === true) return ask(true);
+      if (known === false) return ask(false);
+      try {
+        const result = await ask(true);
+        rememberRequestIdSupport(config.url, true);
+        return result;
+      } catch (error) {
+        if (!unknownRequestId(error)) throw error;
+        rememberRequestIdSupport(config.url, false);
+        if (!fallback) throw error;
+        return ask(false);
+      }
+    });
+  };
   const tool = (title, description, fields, call, write = false) => ({
     title, description, schema: z.strictObject(fields), call, write,
   });
@@ -919,6 +969,16 @@ export function operations(config) {
       error.retryable = false;
       throw error;
     }
+  };
+  const legacyClosedRunError = (parent, action) => {
+    const status = tidyRun(parent.run).status;
+    if (status === 'Unknown') return fail(`This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. The server only allows edits while a run is Running, so it cannot ${action}.`, {
+      code: 'unknown_outcome_run',
+      next: 'Fork the run at its last step, then edit the child and finish it with the intended status; or record a new run with a status.',
+    });
+    return fail(`This run is already finished (status ${status}); cannot ${action}.`, {
+      code: 'run_closed', next: 'Fork the run and edit the child, or record a new run.',
+    });
   };
   const closedRunError = (parent, action) => {
     const status = tidyRun(parent.run).status;
@@ -1675,8 +1735,10 @@ export function operations(config) {
         if (Boolean(steps?.length) === Boolean(atif_steps?.length))
           throw fail('Pass exactly one of steps (engine runs) or atif_steps (ATIF runs).', { code: 'invalid_input' });
         const currentStatus = tidyRun(parent.run).status;
-        if (currentStatus !== 'Running' && (currentStatus === 'Unknown' || !supplied)) throw closedRunError(parent, 'append steps');
-        const base = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, request_id: requestId };
+        const canRepeatClosed = supplied && requestIdSupport.get(config.url) !== false;
+        if (currentStatus !== 'Running' && (currentStatus === 'Unknown' || !canRepeatClosed))
+          throw (requestIdSupport.get(config.url) === false ? legacyClosedRunError : closedRunError)(parent, 'append steps');
+        const base = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision };
         if (parent.atif != null) {
           if (steps) throw fail('This is an ATIF run: append atif_steps (ATIF step objects), not engine steps.', {
             code: 'atif_run', next: 'Pass atif_steps: [{source, message, ...}], or use append_atif_step in the MaxQ Python SDK.',
@@ -1685,7 +1747,7 @@ export function operations(config) {
           try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
           const explicit = parent.run.tags?.logged_ids === true;
-          const marked = supplied && hasRequestMark(parent.steps, requestId);
+          const marked = canRepeatClosed && hasRequestMark(parent.steps, requestId, parent.run.run_id);
           const newDoc = cloneAtifDocument(doc);
           const projection = [];
           for (const rawStep of atif_steps) {
@@ -1708,8 +1770,14 @@ export function operations(config) {
           }
           validateAtifDocument(newDoc);
           const body = { ...base, steps: projection, atif: serializeAtif(newDoc), ...(status ? { status } : {}) };
-          const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-            uncertain: writeUncertain('Append', requestId) }));
+          let meta;
+          try {
+            meta = await writeRecord(body, { requestId, what: 'Append', fallback: currentStatus === 'Running' });
+          } catch (error) {
+            if (currentStatus !== 'Running' && unknownRequestId(error))
+              throw legacyClosedRunError(parent, 'append steps');
+            throw error;
+          }
           return { run: tidyRun(meta), appended_steps: projection.length, atif_step_count: newDoc.steps.length };
         }
         if (atif_steps) throw fail('This run has no ATIF document; append engine steps with steps.', { code: 'not_atif' });
@@ -1725,8 +1793,14 @@ export function operations(config) {
           return engineTextStep(s, parent.run.tokenizer);
         });
         const body = { ...base, steps: built, ...(status ? { status } : {}) };
-        const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-          uncertain: writeUncertain('Append', requestId) }));
+        let meta;
+        try {
+          meta = await writeRecord(body, { requestId, what: 'Append', fallback: currentStatus === 'Running' });
+        } catch (error) {
+          if (currentStatus !== 'Running' && unknownRequestId(error))
+            throw legacyClosedRunError(parent, 'append steps');
+          throw error;
+        }
         return { run: tidyRun(meta), appended_steps: built.length };
       },
       true,
@@ -1745,25 +1819,38 @@ export function operations(config) {
         const requestId = request_id ?? randomUUID();
         const parent = await readForWrite(run);
         const current = tidyRun(parent.run);
+        const legacyUnknown = () => fail('This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. ' +
+          'The server only allows updates while Running, so it cannot be finished in place.', {
+          code: 'unknown_outcome_run',
+          next: 'Fork the run at its last step, then finish the child with the intended status; or record a new run with a status.',
+        });
+        const unchanged = () => {
+          if (status !== current.status) return null;
+          if (final_metrics === undefined) return { run: current };
+          if (parent.atif == null) return null;
+          let stored;
+          try { stored = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          return serializeAtif(stored.final_metrics) === serializeAtif(final_metrics) ? { run: current } : null;
+        };
+        const closedError = () => {
+          const same = unchanged();
+          if (same) return same;
+          throw fail(`This run is already finished (status ${current.status}); its outcome cannot be changed.`, {
+            code: 'already_finished', next: 'Fork the run and finish the child, or record a new run.',
+          });
+        };
+        const canWriteClosed = supplied && requestIdSupport.get(config.url) !== false;
         if (current.status === 'Unknown') {
           if (final_metrics !== undefined)
             throw fail('This run is closed without a recorded outcome; it can be told one status but cannot receive final_metrics. ' +
               'Call finish with status only.', {
               code: 'invalid_input', next: 'Call finish with status and no final_metrics.',
             });
-        } else if (current.status !== 'Running' && !supplied) {
-          let sameMetrics = final_metrics === undefined;
-          if (!sameMetrics && parent.atif != null) {
-            let stored;
-            try { stored = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
-            sameMetrics = serializeAtif(stored.final_metrics) === serializeAtif(final_metrics);
-          }
-          if (status === current.status && sameMetrics) return { run: current };
-          throw fail(`This run is already finished (status ${current.status}); its outcome cannot be changed.`, {
-            code: 'already_finished', next: 'Fork the run and finish the child, or record a new run.',
-          });
+          if (requestIdSupport.get(config.url) === false) throw legacyUnknown();
+        } else if (current.status !== 'Running' && !canWriteClosed) {
+          return closedError();
         }
-        const body = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, steps: [], status, request_id: requestId };
+        const body = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, steps: [], status };
         if (current.status !== 'Unknown' && parent.atif != null) {
           let doc;
           try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
@@ -1779,8 +1866,16 @@ export function operations(config) {
         } else if (current.status !== 'Unknown' && final_metrics !== undefined) {
           throw fail('final_metrics is stored only in an ATIF document; this run has no ATIF document. Finish it with status only.', { code: 'not_atif' });
         }
-        const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-          uncertain: writeUncertain('Finish', requestId) }));
+        let meta;
+        try {
+          meta = await writeRecord(body, { requestId, what: 'Finish', fallback: current.status === 'Running' });
+        } catch (error) {
+          if (current.status !== 'Running' && unknownRequestId(error)) {
+            if (current.status === 'Unknown') throw legacyUnknown();
+            return closedError();
+          }
+          throw error;
+        }
         return { run: tidyRun(meta) };
       },
       true,
