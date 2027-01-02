@@ -254,6 +254,17 @@ export function serializeAtif(doc) {
   });
 }
 
+// Keep integer source text beyond the JS safe range (nanosecond times and similar fields) exact.
+export function parseAtifDocument(text) {
+  return JSON.parse(text, (key, value, context) =>
+    typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value) && context?.source
+      ? JSON.rawJSON(context.source) : value);
+}
+
+export function cloneAtifDocument(doc) {
+  return parseAtifDocument(serializeAtif(doc));
+}
+
 export function projectAtifSteps(steps, explicit) {
   const out = [];
   for (const step of steps) {
@@ -337,10 +348,6 @@ export function engineTextStep(step, tokenizer) {
     };
   });
   const stepBody = recordStep(role, tokens, attributes, spans);
-  if (step.reward !== undefined && step.reward !== null) {
-    if (typeof step.reward !== 'number' || !Number.isFinite(step.reward)) throw bad('reward must be a finite number.');
-    stepBody.reward = step.reward;
-  }
   for (const field of ['timestamp_ns', 'latency_us']) {
     if (step[field] !== undefined) {
       if (!Number.isInteger(step[field]) || step[field] < 0) throw bad(`${field} must be a non-negative integer.`);

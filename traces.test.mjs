@@ -383,14 +383,10 @@ test('empty and partial answers explain statuses, missing text, and error thresh
 });
 
 test('fork, append, and finish run the ATIF and engine branch loop', async t => {
-  const baseDoc = {
-    schema_version: 'ATIF-v1.4', session_id: 's1', agent: { name: 'a', version: '1', model_name: 'm' },
-    steps: [
-      { step_id: 1, source: 'system', message: 'sys', metrics: { prompt_token_ids: [1], completion_token_ids: [2] } },
-      { step_id: 2, source: 'agent', message: 'ok', metrics: { prompt_token_ids: [3], completion_token_ids: [4], logprobs: [-0.1] } },
-    ],
-    extra: { keep: 1, reward: 0.25 }, final_metrics: { total: 1 },
-  };
+  const baseDoc = '{"schema_version":"ATIF-v1.4","session_id":"s1","agent":{"name":"a","version":"1","model_name":"m"},' +
+    '"steps":[{"step_id":1,"source":"system","message":"sys","metrics":{"prompt_token_ids":[1],"completion_token_ids":[2]}},' +
+    '{"step_id":2,"source":"agent","message":"ok","metrics":{"prompt_token_ids":[3],"completion_token_ids":[4],"logprobs":[-0.1]}}],' +
+    '"extra":{"keep":1,"reward":0.25,"ts_ns":1767316000123456789,"big":2305843009213693953},"final_metrics":{"total":1}}';
   const atifRun = { run_id: '11111111-1111-4111-8111-111111111111', model_id: 'm', dataset: 'atif', status: 'Running', revision: 1,
     tags: { session_id: 's1', logged_ids: true }, tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(1), chat_template_hash: null },
     total_reward: 0.25, step_count: 4, total_tokens: 10 };
@@ -400,14 +396,21 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
     tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(2), chat_template_hash: null }, total_reward: null, step_count: 1, total_tokens: 2 };
   const finishedRun = { run_id: '44444444-4444-4444-8444-444444444444', model_id: 'm', dataset: 'agent', status: 'Failed', revision: 3, tags: {},
     tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(2), chat_template_hash: null }, total_reward: 0, step_count: 2, total_tokens: 4 };
+  const finishedAtifDoc = '{"schema_version":"ATIF-v1.4","session_id":"s2","agent":{"name":"a","version":"1"},' +
+    '"steps":[{"step_id":1,"source":"user","message":"hi"}],' +
+    '"extra":{"ts_ns":1767316000123456789,"big":2305843009213693953},"final_metrics":{"cost":1}}';
+  const finishedAtifRun = { run_id: '66666666-6666-4666-8666-666666666666', model_id: 'm', dataset: 'atif', status: 'Succeeded', revision: 2,
+    tags: { session_id: 's2', logged_ids: false },
+    tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(1), chat_template_hash: null }, total_reward: null, step_count: 1, total_tokens: 1 };
   const importedRun = { ...engineRun, run_id: '55555555-5555-4555-8555-555555555555' };
   let lastBody;
   const { url, requests } = await mock(t, ({ method, path, query, body }) => {
     if (path === 's3/record' && method === 'GET') {
-      if (query.run_id === '11111111-1111-4111-8111-111111111111') return { body: { run: atifRun, steps: [], atif: JSON.stringify(baseDoc) } };
+      if (query.run_id === '11111111-1111-4111-8111-111111111111') return { body: { run: atifRun, steps: [], atif: baseDoc } };
       if (query.run_id === '22222222-2222-4222-8222-222222222222') return { body: { run: engineRun, steps: [{ role: 'User', tokens: [1, 2], attributes: {}, tool_calls: [] }], atif: null } };
       if (query.run_id === '33333333-3333-4333-8333-333333333333') return { body: { run: unknownRun, steps: [], atif: null } };
       if (query.run_id === '44444444-4444-4444-8444-444444444444') return { body: { run: finishedRun, steps: [], atif: null } };
+      if (query.run_id === '66666666-6666-4666-8666-666666666666') return { body: { run: finishedAtifRun, steps: [], atif: finishedAtifDoc } };
       if (query.run_id === '55555555-5555-4555-8555-555555555555' && query.history === 'true') return { body: { run: importedRun, steps: [], atif: null } };
       if (query.run_id === BULK) return { status: 404, body: { code: 'NOT_FOUND', message: 'missing' } };
       if (query.run_id === BULK && query.history === 'true') return { status: 404, body: { code: 'NOT_FOUND', message: 'missing' } };
@@ -436,7 +439,11 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(lastBody.create.fork_step_idx, 1);
   assert.equal(lastBody.steps.length, 2);
   const childDoc = JSON.parse(lastBody.atif);
-  assert.deepEqual([childDoc.session_id, childDoc.steps.length, childDoc.final_metrics, childDoc.extra], ['child-1', 1, undefined, { keep: 1 }]);
+  assert.deepEqual([childDoc.session_id, childDoc.steps.length, childDoc.final_metrics], ['child-1', 1, undefined]);
+  assert.equal(childDoc.extra.reward, undefined);
+  assert.equal(childDoc.extra.keep, 1);
+  assert.match(lastBody.atif, /"ts_ns":1767316000123456789/);
+  assert.match(lastBody.atif, /"big":2305843009213693953/);
   await rejected(invoke(cfg, 'fork', { run: '11111111-1111-4111-8111-111111111111', step: 1, confirm: true }), 'atif_run');
   await rejected(invoke(cfg, 'fork', { run: '11111111-1111-4111-8111-111111111111', atif_step: 1, child_session_id: 's1', confirm: true }), 'invalid_input');
   await rejected(invoke(cfg, 'fork', { run: '11111111-1111-4111-8111-111111111111', atif_step: 5, confirm: true }), 'invalid_step');
@@ -452,38 +459,89 @@ test('fork, append, and finish run the ATIF and engine branch loop', async t => 
   assert.equal(lastBody.steps.length, 2);
   assert.equal(lastBody.steps[0].role, 'User');
   assert.deepEqual(JSON.parse(lastBody.atif).steps.at(-1).step_id, 3);
+  assert.match(lastBody.atif, /"ts_ns":1767316000123456789/);
+  assert.match(lastBody.atif, /"big":2305843009213693953/);
   assert.equal(lastBody.revision, 1);
 
   await rejected(invoke(cfg, 'append', { run: '22222222-2222-4222-8222-222222222222', atif_steps: [{ source: 'user', message: 'x' }] }), 'not_atif');
   await rejected(invoke(cfg, 'append', { run: '11111111-1111-4111-8111-111111111111', steps: [{ role: 'User', text: 'x' }] }), 'atif_run');
-  const appendedEngine = await invoke(cfg, 'append', { run: '22222222-2222-4222-8222-222222222222', steps: [{ role: 'Assistant', text: 'done' }], status: 'Succeeded', reward: 1 });
+  const appendedEngine = await invoke(cfg, 'append', { run: '22222222-2222-4222-8222-222222222222', steps: [{ role: 'Assistant', text: 'done' }], status: 'Succeeded' });
   assert.equal(appendedEngine.appended_steps, 1);
   assert.equal(lastBody.steps[0].role, 'Assistant');
   assert.deepEqual(lastBody.steps[0].tokens, bytes('done'));
   assert.equal(lastBody.steps[0].attributes.content, 'done');
   assert.equal(lastBody.status, 'Succeeded');
-  assert.equal(lastBody.total_reward, 1);
+  assert.equal('total_reward' in lastBody, false);
   await rejected(invoke(cfg, 'append', { run: '44444444-4444-4444-8444-444444444444', steps: [{ role: 'User', text: 'x' }] }), 'run_closed');
   await rejected(invoke(cfg, 'append', { run: '33333333-3333-4333-8333-333333333333', atif_steps: [{ source: 'user', message: 'x' }] }), 'unknown_outcome_run');
   await rejected(invoke(cfg, 'append', { run: '55555555-5555-4555-8555-555555555555', atif_steps: [{ source: 'user', message: 'x' }] }), 'imported_run');
   await rejected(invoke(cfg, 'append', { run: BULK, atif_steps: [{ source: 'user', message: 'x' }] }), 'token_batch_run');
 
-  const finished = await invoke(cfg, 'finish', { run: '11111111-1111-4111-8111-111111111111', status: 'Succeeded', reward: 0.75, final_metrics: { cost: 1 } });
+  const finished = await invoke(cfg, 'finish', { run: '11111111-1111-4111-8111-111111111111', status: 'Succeeded', final_metrics: { cost: 1 } });
   assert.equal(finished.run.status, 'Succeeded');
-  assert.equal(finished.run.total_reward, 0.75);
+  assert.equal(finished.run.total_reward, 0.25);
   const finishedDoc = JSON.parse(lastBody.atif);
-  assert.deepEqual([finishedDoc.extra.reward, finishedDoc.extra.keep, finishedDoc.final_metrics], [0.75, 1, { cost: 1 }]);
+  assert.deepEqual([finishedDoc.extra.reward, finishedDoc.extra.keep, finishedDoc.final_metrics], [0.25, 1, { cost: 1 }]);
+  assert.match(lastBody.atif, /"ts_ns":1767316000123456789/);
+  assert.match(lastBody.atif, /"big":2305843009213693953/);
   assert.equal(lastBody.status, 'Succeeded');
-  assert.equal(lastBody.total_reward, 0.75);
+  assert.equal('total_reward' in lastBody, false);
   assert.equal(lastBody.steps.length, 0);
 
   const postsBefore = requests.filter(r => r.method === 'POST' && r.path === 's3/record').length;
-  const same = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed', reward: 0 });
+  const same = await invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Failed' });
   assert.equal(same.run.status, 'Failed');
   assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBefore);
+  const sameMetrics = await invoke(cfg, 'finish', { run: '66666666-6666-4666-8666-666666666666', status: 'Succeeded', final_metrics: { cost: 1 } });
+  assert.equal(sameMetrics.run.status, 'Succeeded');
+  assert.equal(requests.filter(r => r.method === 'POST' && r.path === 's3/record').length, postsBefore);
+  await rejected(invoke(cfg, 'finish', { run: '66666666-6666-4666-8666-666666666666', status: 'Succeeded', final_metrics: { cost: 2 } }), 'already_finished');
   await rejected(invoke(cfg, 'finish', { run: '44444444-4444-4444-8444-444444444444', status: 'Succeeded' }), 'already_finished');
   await rejected(invoke(cfg, 'finish', { run: '33333333-3333-4333-8333-333333333333', status: 'Succeeded' }), 'unknown_outcome_run');
   await rejected(invoke(cfg, 'finish', { run: '22222222-2222-4222-8222-222222222222', status: 'Succeeded', final_metrics: {} }), 'not_atif');
+});
+
+test('append and finish uncertain outcomes say to check replay before retrying', async t => {
+  const runId = '77777777-7777-4777-8777-777777777777';
+  const record = {
+    run: { run_id: runId, model_id: 'm', dataset: 'agent', status: 'Running', revision: 1, tags: {}, total_reward: null,
+      step_count: 0, total_tokens: 0,
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: Array(32).fill(7), chat_template_hash: null } },
+    steps: [], atif: null,
+  };
+  let posts = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req);
+    const path = new URL(req.url, 'http://api').pathname.replace(/^\/v1\//, '');
+    if (path === 's3/record' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(record));
+      return;
+    }
+    if (path === 's3/record' && req.method === 'POST') {
+      posts++;
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const cfg = config('http://127.0.0.1:' + server.address().port, 'write');
+  await assert.rejects(invoke(cfg, 'append', { run: runId, steps: [{ role: 'Assistant', text: 'done' }] }), error => {
+    assert.match(error.message, /Append outcome unknown/);
+    assert.match(error.message, /step count with replay/i);
+    assert.doesNotMatch(error.message, /same revision and payload/);
+    return true;
+  });
+  await assert.rejects(invoke(cfg, 'finish', { run: runId, status: 'Succeeded' }), error => {
+    assert.match(error.message, /Finish outcome unknown/);
+    assert.match(error.message, /status with replay/i);
+    assert.doesNotMatch(error.message, /same change/);
+    return true;
+  });
+  assert.equal(posts, 2);
 });
 
 test('ATIF documents and step helpers validate and project logged IDs', () => {

@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { asWrite, fetchInTurn as fetch, forOthers } from './burst.mjs';
 import { memoryTools } from './memory.mjs';
 import {
-  atifHasIds, atifMapFromSteps, byteTokenizer, chatMessageStep, decodeMqtv, engineTextStep, projectAtifSteps,
-  serializeAtif, stableAtifRunId, validateAtifDocument, validateAtifStep,
+  atifHasIds, atifMapFromSteps, byteTokenizer, chatMessageStep, cloneAtifDocument, decodeMqtv, engineTextStep,
+  parseAtifDocument, projectAtifSteps, serializeAtif, stableAtifRunId, validateAtifDocument, validateAtifStep,
 } from './traces.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
@@ -819,7 +819,7 @@ export function operations(config) {
     const status = tidyRun(parent.run).status;
     if (status === 'Unknown') return fail(`This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. The server only allows edits while a run is Running, so it cannot ${action}.`, {
       code: 'unknown_outcome_run',
-      next: 'Fork the run at its last step, then edit the child and finish it with the intended status and reward; or record a new run with a status.',
+      next: 'Fork the run at its last step, then edit the child and finish it with the intended status; or record a new run with a status.',
     });
     return fail(`This run is already finished (status ${status}); cannot ${action}.`, {
       code: 'run_closed', next: 'Fork the run and edit the child, or record a new run.',
@@ -1477,7 +1477,6 @@ export function operations(config) {
         name: z.string().min(1), token_start: index.optional(), token_len: z.number().int().min(1).optional(),
         call_id: z.string().nullable().optional(), exit_code: z.number().int().nullable().optional(),
       })).optional().describe('Optional tool calls made in this step.'),
-      reward: z.number().nullable().optional().describe('Optional step reward.'),
       timestamp_ns: z.number().int().min(0).optional().describe('Optional non-negative timestamp.'),
       latency_us: z.number().int().min(0).optional().describe('Optional non-negative latency in microseconds.'),
     }).refine(v => v.message !== undefined || (v.text !== undefined) !== (v.tokens !== undefined),
@@ -1506,14 +1505,14 @@ export function operations(config) {
           if (step !== undefined) throw fail('This is an ATIF run: pass atif_step (number of ATIF steps kept), not zero-based engine step.', { code: 'invalid_input' });
           if (child_run_id !== undefined) throw fail('For ATIF runs the child run ID is derived from its session: pass child_session_id instead of child_run_id.', { code: 'invalid_input' });
           let doc;
-          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
           if (atif_step > doc.steps.length)
             throw fail(`Use atif_step from 0 to ${doc.steps.length}.`, { code: 'invalid_step' });
           const sessionId = child_session_id ?? randomUUID();
           if (sessionId === doc.session_id)
             throw fail('child_session_id must differ from the parent session_id; a fork needs its own session.', { code: 'invalid_input' });
-          const childDoc = structuredClone(doc);
+          const childDoc = cloneAtifDocument(doc);
           childDoc.session_id = sessionId;
           childDoc.steps = childDoc.steps.slice(0, atif_step);
           delete childDoc.final_metrics;
@@ -1531,7 +1530,6 @@ export function operations(config) {
               parent_run_id: parent.run.run_id, fork_step_idx: projected.length ? projected.length - 1 : null,
               fork_token_offset: projected.length ? null : 0,
             },
-            ...(typeof childDoc.extra?.reward === 'number' ? { total_reward: childDoc.extra.reward } : {}),
           };
           const result = await asWrite(() => api('s3/record', {
             query: { prefix }, body,
@@ -1555,15 +1553,14 @@ export function operations(config) {
     );
     tools.append = tool(
       'Append steps',
-      'Append steps to a Running recorded run (engine or ATIF). Engine runs: steps with {message} (chat JSON bytes), {role,text} (UTF-8 byte tokenizer), or {role,tokens} raw IDs. ATIF runs: atif_steps (ATIF step objects; step_id defaults to the next contiguous id; logged-ID runs project them, non-logged runs encode text as UTF-8 bytes). Optional status/reward close or update the run in the same write. Do not use for imported or token-batch runs (read-only here). Use after confirming the run ID and payload.',
+      'Append steps to a Running recorded run (engine or ATIF). Engine runs: steps with {message} (chat JSON bytes), {role,text} (UTF-8 byte tokenizer), or {role,tokens} raw IDs. ATIF runs: atif_steps (ATIF step objects; step_id defaults to the next contiguous id; logged-ID runs project them, non-logged runs encode text as UTF-8 bytes). Optional status closes or updates the run in the same write. Do not use for imported or token-batch runs (read-only here). Use after confirming the run ID and payload.',
       {
         run,
         steps: z.array(stepInput).min(1).optional().describe('Engine steps to append (recorded engine runs only).'),
         atif_steps: z.array(predicate).min(1).optional().describe('ATIF steps to append (recorded ATIF runs only).'),
         status: z.enum(['Running', 'Succeeded', 'Failed', 'Cancelled']).optional().describe('Optional status to set in the same write.'),
-        reward: z.number().optional().describe('Optional total reward to set in the same write.'),
       },
-      async ({ run, steps, atif_steps, status, reward }) => {
+      async ({ run, steps, atif_steps, status }) => {
         const parent = await readForWrite(run);
         if (Boolean(steps?.length) === Boolean(atif_steps?.length))
           throw fail('Pass exactly one of steps (engine runs) or atif_steps (ATIF runs).', { code: 'invalid_input' });
@@ -1574,10 +1571,10 @@ export function operations(config) {
             code: 'atif_run', next: 'Pass atif_steps: [{source, message, ...}], or use append_atif_step in the MaxQ Python SDK.',
           });
           let doc;
-          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
           const explicit = parent.run.tags?.logged_ids === true;
-          const newDoc = structuredClone(doc);
+          const newDoc = cloneAtifDocument(doc);
           const projection = [];
           for (const rawStep of atif_steps) {
             const expected = newDoc.steps.length + 1;
@@ -1588,19 +1585,17 @@ export function operations(config) {
             newDoc.steps.push(step);
             projection.push(...projectAtifSteps([step], explicit));
           }
-          if (reward !== undefined) newDoc.extra = { ...(newDoc.extra && typeof newDoc.extra === 'object' ? newDoc.extra : {}), reward };
           validateAtifDocument(newDoc);
-          const body = { ...base, steps: projection, atif: serializeAtif(newDoc),
-            ...(status ? { status } : {}), ...(reward !== undefined ? { total_reward: reward } : {}) };
+          const body = { ...base, steps: projection, atif: serializeAtif(newDoc), ...(status ? { status } : {}) };
           const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-            uncertain: 'Append outcome unknown. Retry with the same arguments; the server reconciles the same revision and payload.' }));
+            uncertain: 'Append outcome unknown. Check the run step count with replay before retrying; if the new steps are there, do not append again. Otherwise retry with the same arguments.' }));
           return { run: tidyRun(meta), appended_steps: projection.length, atif_step_count: newDoc.steps.length };
         }
         if (atif_steps) throw fail('This run has no ATIF document; append engine steps with steps.', { code: 'not_atif' });
         const built = steps.map(s => {
           if (s.message !== undefined) {
             if (s.role !== undefined || s.text !== undefined || s.tokens !== undefined || s.attributes !== undefined ||
-                s.tool_calls !== undefined || s.reward !== undefined || s.timestamp_ns !== undefined || s.latency_us !== undefined)
+                s.tool_calls !== undefined || s.timestamp_ns !== undefined || s.latency_us !== undefined)
               throw fail('A chat message step takes only {message}; for raw text or tokens use {role, text} or {role, tokens}.', { code: 'invalid_input' });
             if (!byteTokenizer(parent.run.tokenizer))
               throw fail(`This run's tokenizer (${parent.run.tokenizer?.name ?? 'unknown'}, vocabulary ${parent.run.tokenizer?.vocab_size ?? '?'}) is not a byte tokenizer, so a chat message cannot be encoded for it. Pass {role, tokens} raw token IDs.`, { code: 'invalid_input' });
@@ -1608,56 +1603,57 @@ export function operations(config) {
           }
           return engineTextStep(s, parent.run.tokenizer);
         });
-        const body = { ...base, steps: built, ...(status ? { status } : {}), ...(reward !== undefined ? { total_reward: reward } : {}) };
+        const body = { ...base, steps: built, ...(status ? { status } : {}) };
         const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-          uncertain: 'Append outcome unknown. Retry with the same arguments; the server reconciles the same revision and payload.' }));
+          uncertain: 'Append outcome unknown. Check the run step count with replay before retrying; if the new steps are there, do not append again. Otherwise retry with the same arguments.' }));
         return { run: tidyRun(meta), appended_steps: built.length };
       },
       true,
     );
     tools.finish = tool(
       'Finish run',
-      'Set the final status (Succeeded, Failed, or Cancelled) and optional reward of a Running recorded run, updating its ATIF document (extra.reward, final_metrics) when present. Use after replay shows a run is still Running or was recorded with status Running, also after append. Already-finished runs with the same status and reward return unchanged; other changes need a fork. Do not use for token-batch (MQIN) runs or runs closed without a recorded outcome, which cannot be finished in place.',
+      'Set the final status (Succeeded, Failed, or Cancelled) of a Running recorded run, updating its ATIF document (final_metrics) when present. Use after replay shows a run is still Running or was recorded with status Running, also after append. Already-finished runs with the same status and matching final_metrics return unchanged; other changes need a fork. Do not use for token-batch (MQIN) runs or runs closed without a recorded outcome, which cannot be finished in place.',
       {
         run,
         status: z.enum(['Succeeded', 'Failed', 'Cancelled']).describe('Final status to record.'),
-        reward: z.number().optional().describe('Optional total reward (also stored in ATIF extra.reward).'),
         final_metrics: z.looseObject({}).optional().describe('ATIF runs only: final_metrics object to store in the ATIF document.'),
       },
-      async ({ run, status, reward, final_metrics }) => {
+      async ({ run, status, final_metrics }) => {
         const parent = await readForWrite(run);
         const current = tidyRun(parent.run);
         if (current.status === 'Unknown')
           throw fail('This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. ' +
             'The server only allows updates while Running, so it cannot be finished in place.', {
             code: 'unknown_outcome_run',
-            next: 'Fork the run at its last step, then finish the child with the intended status and reward; or record a new run with a status.',
+            next: 'Fork the run at its last step, then finish the child with the intended status; or record a new run with a status.',
           });
         if (current.status !== 'Running') {
-          const same = status === current.status &&
-            (reward === undefined || reward === parent.run.total_reward) && final_metrics === undefined;
-          if (same) return { run: current };
-          throw fail(`This run is already finished (status ${current.status}${parent.run.total_reward != null ? `, reward ${parent.run.total_reward}` : ''}); its outcome cannot be changed.`, {
+          let sameMetrics = final_metrics === undefined;
+          if (!sameMetrics && parent.atif != null) {
+            let stored;
+            try { stored = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+            sameMetrics = serializeAtif(stored.final_metrics) === serializeAtif(final_metrics);
+          }
+          if (status === current.status && sameMetrics) return { run: current };
+          throw fail(`This run is already finished (status ${current.status}); its outcome cannot be changed.`, {
             code: 'already_finished', next: 'Fork the run and finish the child, or record a new run.',
           });
         }
         const body = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, steps: [], status };
-        if (reward !== undefined) body.total_reward = reward;
         if (parent.atif != null) {
           let doc;
-          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          try { doc = parseAtifDocument(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
           validateAtifDocument(doc);
-          if (reward !== undefined || final_metrics !== undefined) {
-            if (reward !== undefined) doc.extra = { ...(doc.extra && typeof doc.extra === 'object' ? doc.extra : {}), reward };
-            if (final_metrics !== undefined) doc.final_metrics = final_metrics;
+          if (final_metrics !== undefined) {
+            doc.final_metrics = final_metrics;
             validateAtifDocument(doc);
             body.atif = serializeAtif(doc);
           }
         } else if (final_metrics !== undefined) {
-          throw fail('final_metrics is stored only in an ATIF document; this run has no ATIF document. Finish it with status and reward instead.', { code: 'not_atif' });
+          throw fail('final_metrics is stored only in an ATIF document; this run has no ATIF document. Finish it with status only.', { code: 'not_atif' });
         }
         const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
-          uncertain: `Finish outcome unknown. Retry with the same arguments and revision ${body.revision}; the server reconciles the same change.` }));
+          uncertain: 'Finish outcome unknown. Check the run status with replay before retrying; if it already shows the intended final status, do not retry. Otherwise retry with the same arguments.' }));
         return { run: tidyRun(meta) };
       },
       true,
