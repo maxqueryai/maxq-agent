@@ -21,10 +21,162 @@ export const namespaceId = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA
   .refine(s => !s.includes('..') && !s.split('/').includes('.'));
 
 // Strip ANSI escapes and hidden bidi overrides from untrusted trajectory text.
-const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-const HIDDEN_BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g;
+const hidden = code => (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069) ||
+  code === 0x061C || code === 0xFEFF;
+
+function csiEnd(text, index) {
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (hidden(code)) { index++; continue; }
+    if (code >= 0x40 && code <= 0x7E) return index + 1;
+    index++;
+  }
+  return text.length;
+}
+
+function oscEnd(text, index) {
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (hidden(code)) { index++; continue; }
+    if (code === 0x07 || code === 0x9C) return index + 1;
+    if (code === 0x1B) {
+      let after = index + 1;
+      while (after < text.length && hidden(text.charCodeAt(after))) after++;
+      if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
+    }
+    index++;
+  }
+  return text.length;
+}
+
+function stringEnd(text, index) {
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (hidden(code)) { index++; continue; }
+    if (code === 0x9C) return index + 1;
+    if (code === 0x1B) {
+      let after = index + 1;
+      while (after < text.length && hidden(text.charCodeAt(after))) after++;
+      if (after < text.length && text.charCodeAt(after) === 0x5C) return after + 1;
+    }
+    index++;
+  }
+  return text.length;
+}
+
 export function sanitizeText(value) {
-  return typeof value === 'string' ? value.replace(ANSI_ESCAPE, '').replace(HIDDEN_BIDI, '') : value;
+  if (typeof value !== 'string') return value;
+  const text = value;
+  const parts = [];
+  let index = 0;
+  let pending = 0;
+  while (index < text.length) {
+    let code = text.charCodeAt(index);
+    if (pending) {
+      if (hidden(code)) { index++; continue; }
+      if (code === 0x1B) { pending++; index++; continue; }
+      if (code === 0x5B) { index = csiEnd(text, index + 1); pending--; continue; }
+      if (code === 0x5D) { index = oscEnd(text, index + 1); pending--; continue; }
+      if (code === 0x50 || code === 0x58 || code === 0x5E || code === 0x5F) {
+        index = stringEnd(text, index + 1); pending--; continue;
+      }
+      if (code >= 0x20 && code <= 0x2F) {
+        let after = index;
+        while (after < text.length) {
+          const next = text.charCodeAt(after);
+          if (hidden(next) || (next >= 0x20 && next <= 0x2F)) { after++; continue; }
+          break;
+        }
+        if (after < text.length && text.charCodeAt(after) >= 0x30 && text.charCodeAt(after) <= 0x7E) {
+          index = after + 1; pending--; continue;
+        }
+        pending = 0; continue;
+      }
+      if (code >= 0x30 && code <= 0x7E) { index++; pending--; continue; }
+      pending = 0; continue;
+    }
+    if (hidden(code)) { index++; continue; }
+    if (code === 0x1B) { pending = 1; index++; continue; }
+    if (code === 0x9B) { index = csiEnd(text, index + 1); continue; }
+    if (code === 0x9D) { index = oscEnd(text, index + 1); continue; }
+    if (code === 0x90 || code === 0x98 || code === 0x9E || code === 0x9F) {
+      index = stringEnd(text, index + 1); continue;
+    }
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0A) || (code >= 0x7F && code <= 0x9F)) { index++; continue; }
+    const start = index;
+    index++;
+    while (index < text.length) {
+      code = text.charCodeAt(index);
+      if (code === 0x1B || hidden(code) || (code < 0x20 && code !== 0x09 && code !== 0x0A) ||
+        (code >= 0x7F && code <= 0x9F)) break;
+      index++;
+    }
+    parts.push(text.slice(start, index));
+  }
+  return parts.join('');
+}
+
+function setOwn(out, key, value) {
+  if (key === '__proto__') Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+  else out[key] = value;
+}
+
+function uniqueKey(out, key) {
+  let suffix = 2;
+  let candidate = `${key}#${suffix}`;
+  while (Object.hasOwn(out, candidate)) candidate = `${key}#${++suffix}`;
+  return candidate;
+}
+
+function cleanKey(out, key) {
+  const cleaned = sanitizeText(key);
+  return Object.hasOwn(out, cleaned) ? uniqueKey(out, cleaned) : cleaned;
+}
+
+export function sanitizeValue(value) {
+  if (typeof value === 'string') return sanitizeText(value);
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(sanitizeValue);
+  const out = {};
+  for (const [k, v] of Object.entries(value)) setOwn(out, cleanKey(out, k), sanitizeValue(v));
+  return out;
+}
+
+// Approximate JSON size of a subtree without recursing, so a collapsed value can be counted as unseen text.
+function jsonBytes(value) {
+  let bytes = 0;
+  const stack = [value];
+  while (stack.length) {
+    const item = stack.pop();
+    if (typeof item === 'string') bytes += Buffer.byteLength(item) + 2;
+    else if (item === null) bytes += 4;
+    else if (typeof item === 'number' || typeof item === 'boolean') bytes += String(item).length;
+    else if (Array.isArray(item)) {
+      bytes += 2 + Math.max(0, item.length - 1);
+      for (const v of item) stack.push(v);
+    } else if (item && typeof item === 'object') {
+      const entries = Object.entries(item);
+      bytes += 2 + Math.max(0, entries.length - 1);
+      for (const [k, v] of entries) {
+        bytes += Buffer.byteLength(k) + 3;
+        stack.push(v);
+      }
+    }
+  }
+  return bytes;
+}
+
+export function sanitizeDeep(value, depth = 0, dropped = null) {
+  if (typeof value === 'string') return sanitizeText(value);
+  if (!value || typeof value !== 'object') return value;
+  if (depth >= 32) {
+    if (dropped) dropped.bytes += jsonBytes(value);
+    return '[deep]';
+  }
+  if (Array.isArray(value)) return value.map(item => sanitizeDeep(item, depth + 1, dropped));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) setOwn(out, cleanKey(out, k), sanitizeDeep(v, depth + 1, dropped));
+  return out;
 }
 
 // What a reply left out: rows available per result field, cut text, refused bytes, and more if that is a minimum.
@@ -810,7 +962,7 @@ const everywhere = (config, ask) => async args => {
   }
 };
 
-export function operations(config) {
+export function operations(config, { memory = true } = {}) {
   const api = (path, options) => request(config, path, options);
   const prefix = config.namespace;
   const tool = (title, description, fields, call, write = false) => ({
@@ -1757,7 +1909,8 @@ export function operations(config) {
       },
       true,
     );
-    Object.assign(tools, memoryTools(config, api, tool, fail, ['remember', 'recall', 'forget', 'list']));
+    Object.assign(tools, memoryTools(config, api, tool, fail, memory
+      ? ['remember', 'recall', 'forget', 'list'] : ['recall', 'list']));
   }
   return tools;
 }

@@ -166,7 +166,7 @@ async function save(config, path, options, file) {
   const part = join(dirname(file), `.${randomUUID()}.part`);
   try {
     mkdirSync(dirname(file), { recursive: true });
-    await pipeline(contents(), (await open(part, 'wx')).createWriteStream());
+    await pipeline(contents(), (await open(part, 'wx', 0o600)).createWriteStream());
     renameSync(part, file);
   } catch (error) {
     rmSync(part, { force: true });

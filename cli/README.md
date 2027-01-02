@@ -44,8 +44,9 @@ maxq sql "SELECT run_id, steps FROM runs" --save-to runs.csv
 The `maxq` commands, their flags and their help come from the server. The first required parameter needs no name,
 the others are flags. Answers are plain text on stdout. Errors go to stderr with exit status 1. `--save-to` writes
 every row to a new `.json`, `.jsonl`, `.csv` or `.txt` file inside the current folder and prints only the first
-rows; it refuses paths outside that folder and files that already exist. If the server has no such
-tools, `maxq` says so; use `maxq-agent` below.
+rows; it refuses paths outside that folder and files that already exist. Displayed output removes ANSI escapes
+and hidden bidi overrides by default, in text and JSON alike; pass `--raw` for exact bytes. Files written by
+`--save-to` contain the rows as returned. If the server has no such tools, `maxq` says so; use `maxq-agent` below.
 
 ```sh
 maxq-agent lab stats
@@ -161,13 +162,15 @@ maxq-agent work list
 maxq-agent work forget '{"subject":"user.timezone","kind":"fact"}'
 ```
 
-`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile. `recall` and `list` also work with a read profile. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs; filter by dataset when counting.
+`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile. `recall` and `list` also work with a read profile. On the local MCP server `recall` and `list` follow the profile while `remember` and `forget` need `--memory` or `MAXQ_MEMORY=1`. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs; filter by dataset when counting.
 
 ## Scripts
 
 Operations write JSON to stdout. Errors write JSON to stderr and exit with status 1. After either, the last line
 of stderr is `tokens remaining: X`, an estimate of how much of that answer was left out (`0` = complete, `X+` = at
-least X). Pipes from stdout still receive only JSON.
+least X). Pipes from stdout still receive only JSON. Displayed output removes ANSI escapes and hidden bidi overrides
+by default, in JSON and text alike; pass `--raw` for exact bytes. Files written by `--save-to` contain the rows as
+returned.
 
 ```sh
 maxq-agent lab query '{"limit":0,"group":"status"}'

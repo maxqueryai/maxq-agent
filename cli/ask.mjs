@@ -50,25 +50,29 @@ export function parameters(tool, words) {
 }
 
 // Recorded text can hold escape sequences, which only a terminal would obey.
-const print = (stream, text) => stream.write((stream.isTTY ? sanitizeText(text) : text).replace(/\n?$/, '\n'));
+const print = (stream, text, raw) => stream.write((raw ? text : sanitizeText(text)).replace(/\n?$/, '\n'));
 
 // Runs one command. Returns the names of the tools if it is none of them, or null if this server has no such tools.
-export async function ask(config, command, words, invoke) {
+export async function ask(config, command, words, invoke, raw = false) {
+  if (words.includes('--raw')) {
+    raw = true;
+    words = words.filter(word => word !== '--raw');
+  }
   try {
     const list = await listTools(config, true).catch(error => { throw Object.assign(error, { unlisted: true }); });
     if (!list) return null;
     if (isHelp(command) && !words.length) {
-      print(process.stdout, [list.instructions, ...list.tools.map(tool => help(tool, invoke))].join('\n\n'));
+      print(process.stdout, [list.instructions, ...list.tools.map(tool => help(tool, invoke))].join('\n\n'), raw);
       return;
     }
     if (isHelp(command)) [command, ...words] = [...words, '--help'];
     const tool = list.tools.find(tool => tool.name === command);
     if (!tool) return list.tools.map(tool => tool.name);
-    if (words.includes('--help') || words.includes('-h')) print(process.stdout, help(tool, invoke));
-    else print(process.stdout, await callTool(config, tool, parameters(tool, words), { files: true, inside: process.cwd() }));
+    if (words.includes('--help') || words.includes('-h')) print(process.stdout, help(tool, invoke), raw);
+    else print(process.stdout, await callTool(config, tool, parameters(tool, words), { files: true, inside: process.cwd() }), raw);
   } catch (error) {
     if (!error.said) throw error;
-    print(process.stderr, error.message + '\n' + remaining());
+    print(process.stderr, error.message + '\n' + remaining(), raw);
     process.exitCode = 1;
   }
 }

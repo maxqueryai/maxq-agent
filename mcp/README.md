@@ -30,7 +30,7 @@ maxq-mcp connect lab https://api.maxquery.dev read my-corpus
 
 For another server pass its base URL instead, e.g. `https://your-maxq-base-url`.
 
-Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKILL.md` after restart.
+Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKILL.md` after restart. Add `--memory` to the server args (or set `MAXQ_MEMORY=1`) to expose the memory write tools (`remember` and `forget`).
 
 ```json
 {
@@ -48,10 +48,10 @@ Use the printed path in `mcpServers`; MCP Skills clients load `skill://maxq/SKIL
 | Profile | Tools with other servers |
 | --- | --- |
 | Read | `stats`, `search`, `query`, `replay`, `model_input`, `prompt_before`, `recall`, `list` |
-| Write | `stats`, `search`, `query`, `replay`, `model_input`, `prompt_before`, `recall`, `list`, `fork`, `append`, `finish`, `remember`, `forget` |
+| Write | `stats`, `search`, `query`, `replay`, `model_input`, `prompt_before`, `fork`, `append`, `finish`, `recall`, `list` |
 | Audit | `usage`, `audit` |
 
-Memory tools (`remember`, `recall`, `forget`, `list`) store durable agent memories as trace runs in dataset `memory` with any read or write profile (`remember` and `forget` need write). `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs.
+Memory read tools (`recall`, `list`) follow the profile on local stdio servers; the memory write tools (`remember`, `forget`) are opt-in and need `--memory` or `MAXQ_MEMORY=1` on a write profile. Hosted read connections include `recall` and `list`. The `maxq-agent` CLI exposes `remember` and `forget` with a write profile and `recall`/`list` with either profile. They store durable agent memories as trace runs in dataset `memory`. `remember` supersedes an older memory with the same kind and subject; `forget` deletes the whole group, including superseded versions. Memory content, subject, tags and source_run are stored in clear text; known secret forms are refused before writing, but never store passwords, API keys or tokens. Memory runs carry outcome `Unknown` so they never count as successful agent runs.
 
 Servers with `--trace-segments` describe read-only `schema`/`sql`/`explain`/`read` tools; they replace these read tools unless `MAXQ_ALL_TOOLS=1`, and omit token-batch runs and byte-only text.
 

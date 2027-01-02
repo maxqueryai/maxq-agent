@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { reference } from './shared/discovery.mjs';
-import { operations } from './shared/operations.mjs';
+import { operations, sanitizeText, sanitizeValue } from './shared/operations.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -19,9 +19,14 @@ import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 
 const root = import.meta.dirname;
 const skill = readFileSync(join(root, 'skills/maxq/SKILL.md'), 'utf8');
-const expected = {
+const cliExpected = {
   read: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list'],
   write: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list'],
+  audit: ['usage', 'audit'],
+};
+const expected = {
+  read: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'recall', 'list'],
+  write: ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'fork', 'append', 'finish', 'recall', 'list'],
   audit: ['usage', 'audit'],
 };
 
@@ -36,10 +41,12 @@ function cli(env, ...args) {
 
 const tokensLine = /^tokens remaining: (\d+)\+?$/;
 
-async function mcp(env, era = 'auto') {
+async function mcp(env, era = 'auto', { memory = false } = {}) {
   const client = new Client({ name: 'test', version: '1' }, { versionNegotiation: { mode: era } });
   await client.connect(new StdioClientTransport({
-    command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env'], env: { PATH: process.env.PATH, ...env },
+    command: process.execPath,
+    args: [join(root, 'mcp/mcp.mjs'), 'env', ...(memory ? ['--memory'] : [])],
+    env: { PATH: process.env.PATH, ...env },
   }));
   const call = async (name, args = {}) => {
     const result = await client.callTool({ name, arguments: args });
@@ -67,11 +74,11 @@ for (const [mode, names] of Object.entries(expected)) {
     if (mode !== 'audit') env.MAXQ_NAMESPACE = 'sample';
     const schema = cli(env, 'env', 'schema');
     assert.equal(schema.status, 0);
-    assert.deepEqual(Object.keys(schema.json), names);
-    assert.deepEqual(Object.keys(cli(env, 'env', 'help').json.operations), names);
+    assert.deepEqual(Object.keys(schema.json), cliExpected[mode]);
+    assert.deepEqual(Object.keys(cli(env, 'env', 'help').json.operations), cliExpected[mode]);
     assert.deepEqual(cli(env, 'env', 'help', names[0]).json, schema.json[names[0]]);
     assert.deepEqual(cli(env, 'env', '__never__').json.retryable, false);
-    assert.deepEqual(cli(env, '__complete', 'env', 'schema').stdout.trim().split('\n'), names);
+    assert.deepEqual(cli(env, '__complete', 'env', 'schema').stdout.trim().split('\n'), cliExpected[mode]);
     const scoped = cli(env, 'env', 'skill').stdout;
     assert.equal(scoped, skill + '\n' + reference([mode]));
     assert.ok(!scoped.includes(env.MAXQ_API_KEY));
@@ -103,7 +110,7 @@ for (const [mode, names] of Object.entries(expected)) {
         const guide = await client.readResource({ uri: 'maxq://guide' });
         assert.equal(guide.contents[0].text, skill);
         const ops = await client.readResource({ uri: 'maxq://operations' });
-        assert.equal(ops.contents[0].text, reference([mode]));
+        assert.equal(ops.contents[0].text, reference([mode], undefined, { memory: false }));
         const failure = await call(names[0]);
         assert.equal(failure.data.retryable, true);
         assert.ok(failure.data.hint);
@@ -116,6 +123,67 @@ for (const [mode, names] of Object.entries(expected)) {
     }
   });
 }
+
+test('local MCP memory writes appear only with --memory or MAXQ_MEMORY', async t => {
+  const memory = ['remember', 'recall', 'forget', 'list'];
+  const server = createServer((req, res) => req.url.startsWith('/v1/s3/ask') ? res.writeHead(404).end() : res.destroy()).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  for (const [mode, names] of [['read', ['recall', 'list']], ['write', memory]]) {
+    const env = { MAXQ_URL: url, MAXQ_MODE: mode, MAXQ_API_KEY: randomUUID(), MAXQ_NAMESPACE: 'sample' };
+    for (const start of [{}, { memory: true }, { env: { MAXQ_MEMORY: '1' } }]) {
+      const optedIn = Boolean(start.memory || start.env);
+      const { client } = await mcp({ ...env, ...start.env }, 'auto', { memory: start.memory });
+      try {
+        const tools = (await client.listTools()).tools;
+        const listed = tools.map(tool => tool.name).filter(name => memory.includes(name));
+        assert.deepEqual(listed, mode === 'write' && optedIn ? names : ['recall', 'list'], JSON.stringify(start));
+        const toggled = tools.find(tool => tool.name === 'remember');
+        if (mode === 'write' && optedIn) {
+          assert.equal(toggled.annotations.readOnlyHint, false);
+          assert.equal(tools.find(tool => tool.name === 'forget').annotations.destructiveHint, true);
+        } else {
+          assert.equal(toggled, undefined);
+          assert.equal(tools.find(tool => tool.name === 'forget'), undefined);
+        }
+        assert.equal(tools.find(tool => tool.name === 'recall').annotations.readOnlyHint, true);
+        assert.equal(tools.find(tool => tool.name === 'list').annotations.readOnlyHint, true);
+      } finally {
+        await client.close();
+      }
+    }
+  }
+});
+
+test('sanitizeText strips controls to a fixed point', () => {
+  assert.equal(sanitizeText('\x1b\x1b[0m[31mRED\x1b[0m\u202e'), 'RED');
+  assert.equal(sanitizeText('\x1b\u202e[31mRED'), 'RED');
+  assert.equal(sanitizeText('\u2066\u202e\x1b[31mRED\x1b[0m\u2069'), 'RED');
+  assert.equal(sanitizeText('plain'), 'plain');
+  assert.equal(sanitizeText('A\x1b'), 'A');
+  assert.equal(sanitizeText('A\x1bcB'), 'AB');
+  assert.equal(sanitizeText('A\x1b(0B'), 'AB');
+  assert.equal(sanitizeText('A\x1b7B'), 'AB');
+  for (const control of ['\x00', '\x07', '\x08', '\r', '\x7f', '\x85', '\x9c'])
+    assert.equal(sanitizeText(`A${control}B`), 'AB', JSON.stringify(control));
+  assert.equal(sanitizeText('A\x9b31mB'), 'AB');
+  assert.equal(sanitizeText('A\x9d52;c;QQ==\x9cB'), 'AB');
+  assert.equal(sanitizeText('A\x1b]52;c;QQ==\x07B'), 'AB');
+  assert.equal(sanitizeText('A\x1bP1;2qpayload\x1b\\B'), 'AB');
+  assert.equal(sanitizeText('A\tB\nC'), 'A\tB\nC');
+  assert.equal(sanitizeText('\u200fA\u200e'), '\u200fA\u200e');
+  const started = Date.now();
+  assert.equal(sanitizeText('\x1b'.repeat(32768) + '[0m'.repeat(32768)), '');
+  assert.ok(Date.now() - started < 2000);
+  const collided = sanitizeValue({ a: 1, '\u202ea': 2, 'a#2': 3 });
+  assert.deepEqual(Object.values(collided).sort(), [1, 2, 3]);
+  assert.equal(Object.keys(collided).length, 3);
+  assert.ok(Object.keys(collided).every(key => !key.includes('\u202e')));
+  const proto = sanitizeValue(JSON.parse('{"__proto__":{"a":1},"x":2}'));
+  assert.equal(Object.hasOwn(proto, '__proto__'), true);
+  assert.equal(proto['__proto__'].a, 1);
+});
 
 test('a count of 0 says what this server may not know', async t => {
   const bodies = [];
@@ -362,7 +430,10 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.equal(outline.mcp.steps[3].preview, 'No such file: main.c');
   const one = await ok('replay', { run: failed, step: 3 });
   assert.equal(one.mcp.step.text, 'No such file: main.c');
-  assert.equal(one.cli.step.text, '\x1b[31mNo such file: main.c\x1b[0m\u202E');
+  assert.equal(one.cli.step.text, 'No such file: main.c');
+  const raw = cli(env, 'env', 'replay', JSON.stringify({ run: failed, step: 3 }), '--raw');
+  assert.equal(raw.status, 0);
+  assert.equal(raw.json.step.text, '\x1b[31mNo such file: main.c\x1b[0m\u202E');
   assert.equal(one.mcp.step.token_offset, 30);
   assert.equal(one.mcp.step.tokens, undefined);
   assert.deepEqual((await ok('replay', { run: failed, step: 3, tokens: true })).mcp.step.tokens,
@@ -434,14 +505,27 @@ test('MCP sanitizes trace control characters at every depth and in error text', 
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const { client, call } = await mcp({ PATH: process.env.PATH, MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
-    MAXQ_API_KEY: 'test-key', MAXQ_NAMESPACE: 'sample', MAXQ_MODE: 'read' });
+  const env = { PATH: process.env.PATH, MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
+    MAXQ_API_KEY: 'test-key', MAXQ_NAMESPACE: 'sample', MAXQ_MODE: 'read' };
+  const { client, call } = await mcp(env);
   t.after(() => client.close());
   const step = await call('replay', { run: '01960000-0000-7000-8000-000000000901', step: 0 });
   assert.equal(step.error, false, JSON.stringify(step.data));
   const text = JSON.stringify(step.data);
   assert.ok(!text.includes('\u202e') && !text.includes('\\u001b'), text);
   assert.ok(text.includes('[deep]'), text);
+  assert.ok(Number(step.line.slice(18)) > 0, step.line);
+  const replayCli = args => new Promise(resolve => execFile(process.execPath,
+    [join(root, 'cli/cli.mjs'), 'env', 'replay', JSON.stringify({ run: '01960000-0000-7000-8000-000000000901', step: 0 }), ...args],
+    { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 10000 },
+    (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
+  const cleanCli = await replayCli([]);
+  assert.equal(cleanCli.status, 0, cleanCli.stderr);
+  assert.ok(!cleanCli.stdout.includes('\u202e'), cleanCli.stdout);
+  assert.ok(!cleanCli.stdout.includes('\\u001b'), cleanCli.stdout);
+  const rawCli = await replayCli(['--raw']);
+  assert.equal(rawCli.status, 0, rawCli.stderr);
+  assert.ok(rawCli.stdout.includes('\u202e'), rawCli.stdout);
   const failed = await call('search', { status: 'Failed' });
   assert.equal(failed.error, true);
   const detail = JSON.stringify(failed.data);

@@ -4,14 +4,14 @@ import { reference, schemas } from '../shared/discovery.mjs';
 import { ask } from './ask.mjs';
 import { scripts, suggestions } from './completion.mjs';
 import { oneCall } from '../shared/burst.mjs';
-import { UNSEEN, operations, remaining } from '../shared/operations.mjs';
+import { UNSEEN, operations, remaining, sanitizeText } from '../shared/operations.mjs';
 import { profiles, run } from '../shared/profile.mjs';
 
 const guide = () => readFileSync(new URL('../skills/maxq/SKILL.md', import.meta.url), 'utf8');
 
-function discover(profile, command, args) {
+function discover(profile, command, args, raw = false) {
   if (profile === 'profiles' && command === undefined) return profiles();
-  if (profile === 'skill' && command === undefined) { process.stdout.write(guide()); return; }
+  if (profile === 'skill' && command === undefined) { const text = guide(); process.stdout.write(raw ? text : sanitizeText(text)); return; }
   if (profile === 'completion' && args.length === 0 && Object.hasOwn(scripts, command)) {
     console.log(scripts[command]);
     return;
@@ -29,11 +29,11 @@ function discover(profile, command, args) {
 }
 
 // The server may have tools that this package does not know.
-async function unknown(config, tools, command, words) {
+async function unknown(config, tools, command, words, raw) {
   let names = Object.keys(tools), reason = '';
   if (config.mode !== 'audit') {
     try {
-      const more = await ask(config, command, words, 'maxq-agent <profile>');
+      const more = await ask(config, command, words, 'maxq-agent <profile>', raw);
       if (more === undefined) return;
       names = [...names, ...more ?? []];
     } catch (error) {
@@ -44,20 +44,21 @@ async function unknown(config, tools, command, words) {
   throw Object.assign(new Error('Available operations: schema, ' + names.join(', ') + '.' + reason), { code: 'unknown_operation' });
 }
 
-await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (config, command, args, help) => {
+await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (config, command, args, help, _reload, raw) => {
   const tools = operations(config);
   if (command === 'skill' && !args.length) {
-    process.stdout.write(guide() + '\n' + reference([config.mode]));
+    const text = guide() + '\n' + reference([config.mode]);
+    process.stdout.write(raw ? text : sanitizeText(text));
     return;
   }
   if (['help', '--help', '-h', 'schema'].includes(command)) {
     const [name] = args;
-    if (args.length > 1 || (name && !Object.hasOwn(tools, name))) return unknown(config, tools, 'help', args);
+    if (args.length > 1 || (name && !Object.hasOwn(tools, name))) return unknown(config, tools, 'help', args, raw);
     if (name) return schemas(tools)[name];
     if (command === 'schema') return schemas(tools);
     return { mode: config.mode, operations: Object.fromEntries(Object.entries(tools).map(([key, t]) => [key, t.title])) };
   }
-  if (!Object.hasOwn(tools, command)) return unknown(config, tools, command, args);
+  if (!Object.hasOwn(tools, command)) return unknown(config, tools, command, args, raw);
   if (args.length > 1) throw new Error(help.invoke);
   // stdout stays pure JSON. The line follows it, or the error, on stderr.
   let line = remaining();

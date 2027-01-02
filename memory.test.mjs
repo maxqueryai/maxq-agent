@@ -25,7 +25,7 @@ function cli(env, ...args) {
 async function mcp(env) {
   const client = new Client({ name: 'memory-test', version: '1' });
   await client.connect(new StdioClientTransport({
-    command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env'], env: { PATH: process.env.PATH, ...env },
+    command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env', '--memory'], env: { PATH: process.env.PATH, ...env },
   }));
   const call = async (name, args = {}) => {
     const result = await client.callTool({ name, arguments: args });

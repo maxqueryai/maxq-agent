@@ -7,10 +7,10 @@ export function schemas(tools) {
     [name, { title: t.title, description: t.description, write: t.write, input: z.toJSONSchema(t.schema, { io: 'input' }) }]));
 }
 
-export function reference([mode], list) {
+export function reference([mode], list, options) {
   const lines = ['# MaxQ operations', ''];
   const own = (list?.tools ?? []).map(({ name, description, inputSchema }) => [name, { description, input: inputSchema }]);
-  for (const [name, { description, write, input }] of [...own, ...Object.entries(schemas(kept(operations({ mode }), list)))]) {
+  for (const [name, { description, write, input }] of [...own, ...Object.entries(schemas(kept(operations({ mode }, options), list)))]) {
     lines.push('## ' + name + (write ? ' (mutates state)' : ''), '', description, '');
     const fields = Object.entries(input.properties ?? {});
     for (const [key, field] of fields) {
