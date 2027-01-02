@@ -3,6 +3,39 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const calls = new AsyncLocalStorage();
 let tickets = 0;
+const zlib = process.getBuiltinModule('node:zlib');
+
+function probeZstd() {
+  if (typeof zlib.zstdCompressSync !== 'function' || typeof zlib.zstdDecompressSync !== 'function' ||
+      typeof zlib.createZstdDecompress !== 'function') return false;
+  try {
+    const payload = Buffer.from('maxq zstd capability check '.repeat(4));
+    const frame = zlib.zstdCompressSync(payload);
+    const both = Buffer.concat([payload, payload]);
+    if (!zlib.zstdDecompressSync(Buffer.concat([frame, frame])).equals(both)) return false;
+    let rejectsTruncated = false;
+    try {
+      zlib.zstdDecompressSync(frame.subarray(0, Math.max(1, frame.length >> 1)));
+    } catch {
+      rejectsTruncated = true;
+    }
+    return rejectsTruncated;
+  } catch {
+    return false;
+  }
+}
+
+let zstdOk;
+export function zstdUsable() {
+  if (zstdOk === undefined) zstdOk = probeZstd();
+  return zstdOk;
+}
+
+let acceptEncoding;
+function wantedEncoding() {
+  if (acceptEncoding === undefined) acceptEncoding = zstdUsable() ? 'zstd, gzip' : 'gzip';
+  return acceptEncoding;
+}
 
 // The official TypeScript SDK gives up on a call after 60 s, so a call waits at most 45 s in all.
 const thisCall = (signal, seconds = 45) => calls.getStore() ?? { ticket: tickets++, signal, waited: 0, patience: seconds * 1000 };
@@ -73,51 +106,110 @@ function move(line) {
 
 // The part of fetch's Response that callers here use, over one keep-alive HTTP/1.1 socket.
 function readResponse(res) {
-  let error, data, ended = false;
+  let error, data, rawEnded = false, stream = null, decoder = null, collecting = false;
+  const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase().trim();
+  const decoderOf = sync => encoding === 'gzip' || encoding === 'x-gzip'
+    ? (sync ? zlib.gunzipSync : zlib.createGunzip)
+    : encoding === 'deflate' ? (sync ? zlib.unzipSync : zlib.createUnzip)
+      : encoding === 'br' ? (sync ? zlib.brotliDecompressSync : zlib.createBrotliDecompress)
+        : encoding === 'zstd' && zstdUsable()
+          ? (sync ? zlib.zstdDecompressSync : zlib.createZstdDecompress) : null;
+  const sync = encoding && encoding !== 'identity' ? decoderOf(true) : null;
+  const create = encoding && encoding !== 'identity' ? decoderOf(false) : null;
   res.on('error', e => { error ??= e; });
   res.on('aborted', () => { error ??= new Error('aborted'); });
-  let stream = res;
-  const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase().trim();
-  let decoder;
-  if (encoding && encoding !== 'identity') {
-    const zlib = process.getBuiltinModule('node:zlib');
-    decoder = encoding === 'gzip' || encoding === 'x-gzip' ? zlib.createGunzip()
-      : encoding === 'deflate' ? zlib.createUnzip()
-        : encoding === 'br' ? zlib.createBrotliDecompress() : null;
-    if (decoder) {
-      decoder.on('error', e => { error ??= e; });
-      res.on('error', e => decoder.destroy(e));
-      res.pipe(decoder);
-      stream = decoder;
-    } else {
-      res.resume();
-      error = new Error('unsupported content encoding ' + encoding);
-    }
+  res.once('end', () => { rawEnded = true; });
+  if (encoding && encoding !== 'identity' && !sync && !create) {
+    res.resume();
+    error = new Error('unsupported content encoding ' + encoding);
   }
-  const failed = () => res.abortReason ?? error ?? ((res.destroyed && !res.complete) || (stream.destroyed && !ended) ? new Error('aborted') : null);
-  stream.on('end', () => { ended = true; });
-  const collect = () => data ??= new Promise((resolve, reject) => {
-    const start = failed();
-    if (start) return reject(start);
+  const failed = () => res.abortReason ?? error ?? ((res.destroyed && !res.complete && !rawEnded) || (stream?.destroyed && !rawEnded) ? new Error('aborted') : null);
+  const decode = raw => {
+    if (!encoding || encoding === 'identity') return raw;
+    if (!sync) throw new Error('unsupported content encoding ' + encoding);
+    return sync(raw);
+  };
+  const onDone = fn => {
+    res.once('end', fn);
+    res.once('close', fn);
+    res.once('error', fn);
+  };
+  const cancel = () => { res.destroy(); decoder?.destroy(); if (stream && stream !== res) stream.destroy(); return Promise.resolve(); };
+  const collectStream = () => new Promise((resolve, reject) => {
+    const startFailed = failed();
+    if (startFailed) return reject(startFailed);
     const chunks = [];
     const cleanup = () => { stream.off('data', onData); stream.off('end', onEnd); stream.off('error', onErr); stream.off('close', onClose); };
     const onData = chunk => chunks.push(chunk);
-    const onEnd = () => { ended = true; cleanup(); resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)); };
+    const onEnd = () => { cleanup(); resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)); };
     const onErr = e => { error ??= e; cleanup(); reject(res.abortReason ?? error); };
-    const onClose = () => { if (ended) return; cleanup(); reject(failed() ?? new Error('aborted')); };
+    const onClose = () => { if (rawEnded) return; cleanup(); reject(failed() ?? new Error('aborted')); };
     stream.on('data', onData);
     stream.once('end', onEnd);
     stream.once('error', onErr);
     stream.once('close', onClose);
   });
-  const cancel = () => { res.destroy(); decoder?.destroy(); return Promise.resolve(); };
+  const startStream = () => {
+    if (stream) return stream;
+    if (collecting) {
+      const { Readable } = process.getBuiltinModule('node:stream');
+      const source = data;
+      stream = Readable.from((async function* () { yield await source; })());
+      stream.cancel = cancel;
+      return stream;
+    }
+    if (create) {
+      decoder = create();
+      decoder.on('error', e => { error ??= e; });
+      res.on('error', e => decoder.destroy(e));
+      res.pipe(decoder);
+      stream = decoder;
+    } else if (error) {
+      const { Readable } = process.getBuiltinModule('node:stream');
+      stream = new Readable({ read() { this.destroy(error); } });
+      stream.cancel = cancel;
+      return stream;
+    } else stream = res;
+    stream.cancel = cancel;
+    return stream;
+  };
+  const collect = () => {
+    if (data) return data;
+    if (collecting) return data;
+    collecting = true;
+    if (stream || (!sync && create)) {
+      const body = startStream();
+      if (body === res && error) { data = Promise.reject(error); return data; }
+      data = collectStream();
+      return data;
+    }
+    data = new Promise((resolve, reject) => {
+      const startFailed = failed();
+      if (startFailed) return reject(startFailed);
+      const chunks = [];
+      const cleanup = () => { res.off('data', onData); res.off('end', onEnd); res.off('error', onErr); res.off('close', onClose); };
+      const onData = chunk => chunks.push(chunk);
+      const onEnd = () => {
+        rawEnded = true;
+        cleanup();
+        try { resolve(decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks))); } catch (e) { reject(e); }
+      };
+      const onErr = e => { error ??= e; cleanup(); reject(res.abortReason ?? error); };
+      const onClose = () => { if (rawEnded) return; cleanup(); reject(failed() ?? new Error('aborted')); };
+      res.on('data', onData);
+      res.once('end', onEnd);
+      res.once('error', onErr);
+      res.once('close', onClose);
+    });
+    return data;
+  };
   res.cancel = cancel;
-  stream.cancel = cancel;
   return {
     status: res.statusCode,
     ok: res.statusCode >= 200 && res.statusCode < 300,
     headers: { get: name => res.headers[name.toLowerCase()] ?? null },
-    body: stream,
+    get body() { return startStream(); },
+    onDone,
     text: () => collect().then(buf => buf.toString('utf8')),
     arrayBuffer: () => collect().then(buf => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)),
   };
@@ -130,7 +222,7 @@ function open(url, { method = 'GET', headers = {}, body, signal, redirect } = {}
     const target = new URL(url);
     const payload = body == null ? null : Buffer.isBuffer(body) || body instanceof Uint8Array ? body : String(body);
     const head = {};
-    for (const [name, value] of Object.entries({ 'accept-encoding': 'gzip', 'user-agent': 'maxq-agent', ...headers }))
+    for (const [name, value] of Object.entries({ 'accept-encoding': wantedEncoding(), 'user-agent': 'maxq-agent', ...headers }))
       head[name.toLowerCase()] = value;
     if (payload !== null && head['content-length'] === undefined) head['content-length'] = Buffer.byteLength(payload);
     const transport = target.protocol === 'https:'
@@ -197,7 +289,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
       const signals = [seconds && AbortSignal.timeout(seconds * 1000), !write && signal].filter(Boolean);
       const response = await open(url, { ...init, signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] });
       const { status } = response, now = Date.now();
-      if (response.ok && response.body) {
+      if (response.ok) {
         line.limit += 1 / line.limit;
         line.pause = 100;
         line.probe = now + 100;
@@ -205,9 +297,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
         call.refusal = null;
         let released = false;
         const settle = () => { if (!released) { released = true; leave(); } };
-        response.body.once('end', settle);
-        response.body.once('close', settle);
-        response.body.once('error', settle);
+        response.onDone(settle);
         return response;
       }
       if (status !== 429 && status !== 503) {

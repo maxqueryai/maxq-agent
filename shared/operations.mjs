@@ -71,8 +71,10 @@ function stringEnd(text, index) {
   return null;
 }
 
+const UNSAFE_TEXT = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/;
+
 export function sanitizeText(value) {
-  if (typeof value !== 'string') return value;
+  if (typeof value !== 'string' || !UNSAFE_TEXT.test(value)) return value;
   const text = value;
   const parts = [];
   let index = 0;
@@ -202,7 +204,14 @@ export function sanitizeDeep(value, depth = 0, dropped = null) {
 export const UNSEEN = Symbol('unseen');
 
 // Bytes per token, measured with two public tokenizers on real replies: 3.0-3.7, and 1.7-1.9 for lists of IDs.
-const tokens = text => Buffer.byteLength(text) / (text.match(/\d/g)?.length > text.length / 4 ? 1.7 : 3.4);
+function tokens(text) {
+  let digits = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 48 && c <= 57 && ++digits * 4 > text.length) return Buffer.byteLength(text) / 1.7;
+  }
+  return Buffer.byteLength(text) / 3.4;
+}
 
 // Sizes unseen rows like the average shown row. This is not the caller's own budget.
 export function remaining(shown, { rows = {}, cut = '', bytes = 0, more, parts = {} } = {}) {
@@ -305,18 +314,24 @@ export function parseExact(text) {
   const n = text.length;
   let out = '';
   let last = 0;
+  let i = 0;
   let key = null;
-  for (let i = 0; i < n;) {
+  while (i < n) {
     const ch = text.charCodeAt(i);
     if (ch === 34) {
-      // A string is a key when a colon follows it; escapes skip the next character.
-      const start = i++;
-      while (i < n) {
-        const c = text.charCodeAt(i);
-        if (c === 92) i += 2;
-        else if (c === 34) { i++; break; }
-        else i++;
-      }
+      const start = i;
+      let end = text.indexOf('"', i + 1);
+      if (end === -1) return JSON.parse(text);
+      if (text.charCodeAt(end - 1) === 92) {
+        i++;
+        while (i < n) {
+          const c = text.charCodeAt(i);
+          if (c === 92) { i += 2; continue; }
+          if (c === 34) { i++; break; }
+          i++;
+        }
+        end = i - 1;
+      } else i = end + 1;
       let j = i;
       while (j < n) {
         const c = text.charCodeAt(j);
@@ -324,50 +339,56 @@ export function parseExact(text) {
         else break;
       }
       if (text.charCodeAt(j) === 58) {
-        const raw = text.slice(start + 1, i - 1);
-        key = raw.includes('\\') ? JSON.parse(text.slice(start, i)) : raw;
+        const raw = text.slice(start + 1, end);
+        key = raw.includes('\\') ? JSON.parse(text.slice(start, end + 1)) : raw;
         i = j + 1;
-      } else key = null;
+        continue;
+      }
+      key = null;
       continue;
     }
-    // Objects and arrays consume the pending key; commas clear it.
     if (ch === 123 || ch === 91) { key = null; i++; continue; }
     if (ch === 125 || ch === 93 || ch === 44 || ch === 58) { if (ch === 44) key = null; i++; continue; }
     if (ch === 32 || ch === 10 || ch === 13 || ch === 9) { i++; continue; }
     if (ch === 45 || (ch >= 48 && ch <= 57)) {
-      // Read one JSON number token. Anything else stays for JSON.parse to refuse.
-      const start = i, digit = c => c >= 48 && c <= 57;
+      const start = i;
+      let digits = 0, special = false;
       if (ch === 45) i++;
       const first = text.charCodeAt(i);
-      if (first === 48) i++;
+      if (first === 48) { digits = 1; i++; }
       else if (first >= 49 && first <= 57) {
         i++;
-        while (i < n && digit(text.charCodeAt(i))) i++;
+        while (i < n) {
+          const c = text.charCodeAt(i);
+          if (c < 48 || c > 57) break;
+          i++;
+        }
+        digits = i - start - (ch === 45 ? 1 : 0);
       } else { key = null; continue; }
       if (text.charCodeAt(i) === 46) {
+        special = true;
         let j = i + 1;
-        while (j < n && digit(text.charCodeAt(j))) j++;
+        while (j < n) { const c = text.charCodeAt(j); if (c < 48 || c > 57) break; j++; }
         if (j > i + 1) i = j;
       }
       const exp = text.charCodeAt(i);
       if (exp === 101 || exp === 69) {
+        special = true;
         let j = i + 1;
         const sign = text.charCodeAt(j);
         if (sign === 43 || sign === 45) j++;
-        const digits = j;
-        while (j < n && digit(text.charCodeAt(j))) j++;
-        if (j > digits) i = j;
+        const mark = j;
+        while (j < n) { const c = text.charCodeAt(j); if (c < 48 || c > 57) break; j++; }
+        if (j > mark) i = j;
       }
-      const token = text.slice(start, i);
       const name = key;
       key = null;
-      const value = Number(token);
-      const exact = name !== null && (name.endsWith('run_id') || name.endsWith('_ns')) ||
-        Number.isInteger(value) && !Number.isSafeInteger(value);
-      if (exact) {
-        out += text.slice(last, start) + '"' + token + '"';
-        last = i;
+      let quote = name !== null && (name.endsWith('run_id') || name.endsWith('_ns'));
+      if (!quote && (special || digits >= 16)) {
+        const value = Number(text.slice(start, i));
+        quote = Number.isInteger(value) && !Number.isSafeInteger(value);
       }
+      if (quote) { out += text.slice(last, start) + '"' + text.slice(start, i) + '"'; last = i; }
       continue;
     }
     key = null;
