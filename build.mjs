@@ -21,7 +21,7 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }));
     copyFileSync(join(root, name, 'README.md'), join(dir, 'README.md'));
     copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
-    for (const path of ['shared/ask.mjs', 'shared/burst.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
+    for (const path of ['shared/ask.mjs', 'shared/burst.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'shared/traces.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       const text = readFileSync(join(root, path), 'utf8');
       // Comments, indentation and line breaks inside brackets or after a semicolon stay in the repository. No template literal here has more than one line.

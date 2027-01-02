@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 // Every request below waits for its turn.
 import { asWrite, fetchInTurn as fetch, forOthers } from './burst.mjs';
+import {
+  atifHasIds, atifMapFromSteps, byteTokenizer, chatMessageStep, decodeMqtv, engineTextStep, projectAtifSteps,
+  serializeAtif, stableAtifRunId, validateAtifDocument, validateAtifStep,
+} from './traces.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -83,6 +87,9 @@ function serverError(text) {
 // Hosted MCP passes a slot that bounds what it reads. Local clients read a response whole.
 // A body that breaks off is empty, and the caller reports a failed response.
 export const readBody = (response, slot) => slot ? slot.read(response) : response.text().catch(() => '');
+export const readBytes = async (response, slot) => slot?.readBytes
+  ? slot.readBytes(response)
+  : new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
 
 // Sends one request and returns the response, whatever its status.
 export async function send(config, path, { query, body, uncertain, accept, seconds = 90 } = {}) {
@@ -186,6 +193,68 @@ function stepText({ tokens, attributes }, tokenizer) {
     ? Buffer.from(tokens).toString('utf8') : extractChatAttrText(attributes);
 }
 
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+const utf8Loose = new TextDecoder('utf-8');
+const allBytes = list => Array.isArray(list) && list.every(t => Number.isInteger(t) && t >= 0 && t <= 255);
+function decodeUtf8(tokenList) {
+  if (!allBytes(tokenList)) return { error: 'tokens above 255' };
+  try { return { text: utf8Strict.decode(new Uint8Array(tokenList)) }; }
+  catch { return { error: 'invalid UTF-8' }; }
+}
+const joinNotes = (...notes) => notes.filter(Boolean).join(' ');
+
+// Paging for reconstructed model input: messages, then prompt token IDs.
+function truncateMessage(message, maxChars) {
+  if (!maxChars || !message || typeof message !== 'object') return message;
+  const copy = { ...message };
+  for (const field of ['content', 'reasoning_content']) {
+    if (typeof copy[field] === 'string' && copy[field].length > maxChars) {
+      copy[field] = safeSlice(copy[field], maxChars);
+      copy[field === 'content' ? 'content_truncated' : 'reasoning_truncated'] = true;
+    } else if (Array.isArray(copy[field])) {
+      copy[field] = copy[field].map(part => {
+        if (typeof part?.text === 'string' && part.text.length > maxChars) {
+          copy[field === 'content' ? 'content_truncated' : 'reasoning_truncated'] = true;
+          return { ...part, text: safeSlice(part.text, maxChars) };
+        }
+        return part;
+      });
+    }
+  }
+  return copy;
+}
+
+function pageInput(out, { message_offset, message_limit, max_chars, token_offset, token_limit } = {}, includeTokens) {
+  if (Array.isArray(out.messages)) {
+    const total = out.messages.length;
+    const offset = message_offset ?? 0;
+    if (offset > 0 && offset >= total)
+      throw fail(`message_offset ${offset} is past messages_total (${total}).`, { code: 'invalid_input' });
+    const paged = message_offset !== undefined || message_limit !== undefined || max_chars !== undefined;
+    if (paged) {
+      const messagesOut = out.messages.slice(offset, message_limit === undefined ? undefined : offset + message_limit)
+        .map(message => truncateMessage(message, max_chars));
+      out.messages = messagesOut;
+      out.messages_total = total;
+      out.message_offset = offset;
+      if (offset + messagesOut.length < total) out.next_message_offset = offset + messagesOut.length;
+    }
+  }
+  if (includeTokens && Array.isArray(out.prompt_token_ids) && (token_offset !== undefined || token_limit !== undefined)) {
+    const ids = out.prompt_token_ids;
+    const offset = token_offset ?? 0;
+    if (offset > 0 && offset >= ids.length)
+      throw fail(`token_offset ${offset} is past prompt_token_count (${ids.length}).`, { code: 'invalid_input' });
+    out.prompt_token_ids = ids.slice(offset, token_limit === undefined ? undefined : offset + token_limit);
+    out.token_offset = offset;
+    out.prompt_token_count = ids.length;
+    if (offset + out.prompt_token_ids.length < ids.length) out.next_token_offset = offset + out.prompt_token_ids.length;
+  } else if (!includeTokens && (token_offset !== undefined || token_limit !== undefined)) {
+    out.note = joinNotes(out.note, 'Pass tokens=true to page prompt_token_ids.');
+  }
+  return out;
+}
+
 function stepView(step, idx, offset, tokenizer, tokens) {
   const { role, timestamp_ns, latency_us, reward, tool_calls, attributes } = step;
   const view = { step_idx: idx, role, token_offset: offset, token_len: step.tokens.length,
@@ -233,11 +302,11 @@ function messages(steps) {
 const copied = step => step.is_copied_context ?? step.copied_context ?? false;
 
 // Mirrors rebuild_model_input in the Python SDK. Logged prompt IDs are never retokenized.
-function modelInput(record, stepId, includeTokens) {
+function modelInput(record, stepId, includeTokens, paging = {}) {
   if (record.atif == null) {
-    throw fail('This run has no ATIF trajectory (standard engine run). Do not retry model_input on this run; call replay for zero-based engine steps instead.', {
+    throw fail('This run has no ATIF trajectory. Do not retry model_input on this run; use prompt_before for zero-based engine steps, or replay to read its steps.', {
       code: 'not_atif',
-      next: 'Call replay on this run (omit step for outline, or pass zero-based step).',
+      next: 'Call prompt_before(run, step) for the input before an engine step, or replay to read steps without mapping to an ATIF step.',
     });
   }
   const data = JSON.parse(record.atif);
@@ -263,13 +332,13 @@ function modelInput(record, stepId, includeTokens) {
     prompt = window.flatMap(st => [...Buffer.from(plainText(st.message ?? ''), 'utf8')]);
     provenance = 'synthesized';
   }
-  return {
+  return pageInput({
     run_id: record.run.run_id, imported: record.imported, session_id: data.session_id, at_step_id: stepId,
     model_name: target.model_name ?? record.run.model_id, token_provenance: provenance,
     prompt_token_count: prompt === null ? null : prompt.length, context_window_start_step: start,
     messages: messages(window), tool_definitions: target.tool_definitions ?? data.agent?.tool_definitions ?? null,
     ...(includeTokens ? { prompt_token_ids: prompt } : {}),
-  };
+  }, paging, includeTokens);
 }
 
 const spellings = (...names) => new Map(names.map(name => [name.toLowerCase(), name]));
@@ -529,6 +598,63 @@ async function collections(config, since = Date.now() - 10_000) {
   return { names: state.names, unsure: state.unsure };
 }
 
+// Cached status totals of one collection, so an empty or partial answer can say what does exist.
+async function statusCounts(config, history) {
+  const state = knowledge(config);
+  const key = history ? 'true' : 'false';
+  state.status ??= {};
+  const seen = state.status[key];
+  if (seen && seen.at > Date.now() - 10_000) return seen.promise;
+  const entry = { at: Date.now() };
+  entry.promise = request({ ...config, reads: undefined }, 's3/query', {
+    body: { prefix: config.namespace, history: Boolean(history), query: { group: 'status', limit: 0 } }, seconds: 5,
+  }).then(data => {
+    const counts = {};
+    let recorded = 0;
+    for (const group of data.groups ?? []) {
+      const runs = group?.stats?.runs ?? 0;
+      if (runs > 0) {
+        const name = String(group.key);
+        counts[name] = (counts[name] ?? 0) + runs;
+        recorded += runs;
+      }
+    }
+    const total = typeof data.count === 'number' ? data.count : recorded;
+    return { total, counts, no_status: Math.max(0, total - recorded) };
+  }).catch(() => { entry.at = 0; return null; });
+  state.status[key] = entry;
+  return entry.promise;
+}
+
+// The status values a filter mentions, to explain a zero match or an incomplete group breakdown.
+function statusFilters(expr, found = []) {
+  if (!expr || typeof expr !== 'object') return found;
+  if (Array.isArray(expr.field) && expr.field[0] === 'status' && expr.field[1] === 'eq') found.push(expr.field[2]);
+  for (const key of ['all', 'any']) if (Array.isArray(expr[key])) expr[key].forEach(item => statusFilters(item, found));
+  if ('not' in expr) statusFilters(expr.not, found);
+  return found;
+}
+
+function outcomeNote(diagnosis, filtered) {
+  if (!diagnosis || diagnosis.total === 0) return null;
+  const parts = [];
+  const counts = Object.entries(diagnosis.counts).filter(([name, n]) => n > 0 && name !== filtered)
+    .sort((a, b) => a[0].localeCompare(b[0])).map(([name, n]) => `${name}: ${n}`);
+  if (filtered) parts.push(`No run matches status ${filtered}.`);
+  if (counts.length) parts.push(`Other runs in this collection: ${counts.join(', ')}.`);
+  if (diagnosis.counts.Unknown && filtered !== 'Unknown')
+    parts.push('Unknown means no known outcome: neither Failed nor Succeeded.');
+  if (diagnosis.no_status > 0) parts.push(`${diagnosis.no_status} run(s) have no recorded status (token-batch runs ingested from MQIN); ` +
+    'search lists recorded/imported runs only. List them with query and read one with replay.');
+  if (!parts.length) return null;
+  if (!filtered && !counts.length && !diagnosis.counts.Unknown) parts.unshift('No run matches.');
+  return parts.join(' ');
+}
+
+function statusCountsField(diagnosis) {
+  return { ...diagnosis.counts, ...(diagnosis.no_status ? { no_status: diagnosis.no_status } : {}) };
+}
+
 // Counts, orders and pages of two collections do not add up, so their answers stay apart.
 const everywhere = (config, ask) => async args => {
   if (args.history !== undefined) return ask(args);
@@ -632,6 +758,203 @@ export function operations(config) {
       return get(!first);
     });
   };
+  // Raw token streams (MQTV) work for recorded and token-batch runs alike. A missing run returns null.
+  const trajectories = async id => {
+    const response = await send(config, 's3/trajectories', {
+      body: { prefix, targets: [{ run_id: id }] }, accept: 'application/octet-stream',
+    });
+    const bytes = await readBytes(response, config.reads?.());
+    if (!response.ok) {
+      if (response.status === 404 && !/unsupported/i.test(utf8Loose.decode(bytes))) return null;
+      throw refused(response.status, utf8Loose.decode(bytes), false);
+    }
+    if (!bytes.length) throw fail('MaxQ returned an empty trajectory reply. Check that it was not cut off and retry.', {
+      code: 'broken_off', retryable: true,
+    });
+    try { return decodeMqtv(bytes); } catch (error) {
+      throw fail('Invalid trajectory reply from MaxQ: ' + error.message, { code: 'invalid_response' });
+    }
+  };
+  // The token-batch fallback for a run that has no recorded or imported ATIF record.
+  const tokenBatchOf = async (error, id, history) => {
+    if (error.status !== 404 || history === true) return null;
+    const batch = await trajectories(id);
+    return batch ? { ...batch, run_id: id } : null;
+  };
+  const tokenBatchError = (mode, id) => fail(`Run ${id} is a token-batch (MQIN) run: it stores only step roles and token IDs, ` +
+    `with no ATIF document, messages, tool calls, status or model. Use replay instead.`, {
+    code: 'token_batch_run',
+    next: `Call replay with run="${id}" (add step, tokens=true or decode="utf8-bytes" as needed).`,
+  });
+  // One small query gives a token-batch run's recorded catalog fields (dataset, reward).
+  const batchCatalog = id => api('s3/query', {
+    body: { prefix, query: { filter: { field: ['id', 'eq', id] }, group: 'dataset', limit: 0 } }, seconds: 10,
+  }).then(data => {
+    const group = data.groups?.[0];
+    if (!group) return {};
+    return {
+      dataset: group.key ?? undefined,
+      ...(Number.isFinite(group.mean_reward) ? { total_reward: group.mean_reward } : {}),
+      ...(Number.isFinite(group.stats?.steps) ? { step_count: group.stats.steps } : {}),
+      ...(Number.isFinite(group.stats?.tokens) ? { total_tokens: group.stats.tokens } : {}),
+    };
+  }).catch(() => ({}));
+  const readForWrite = async id => {
+    try {
+      return await record(id, false);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      if (await record(id, true).catch(() => null))
+        throw fail('This is an imported run. Imported runs are read-only; this tool edits recorded runs only.', { code: 'imported_run', retryable: false });
+      if (await trajectories(id))
+        throw fail(`Run ${id} is a token-batch (MQIN) run: it stores only step roles and token IDs, so it cannot be edited or finished here.`, {
+          code: 'token_batch_run', retryable: false, next: `Read it with replay(run="${id}"), or record a new run to edit and finish.`,
+        });
+      error.retryable = false;
+      throw error;
+    }
+  };
+  const closedRunError = (parent, action) => {
+    const status = tidyRun(parent.run).status;
+    if (status === 'Unknown') return fail(`This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. The server only allows edits while a run is Running, so it cannot ${action}.`, {
+      code: 'unknown_outcome_run',
+      next: 'Fork the run at its last step, then edit the child and finish it with the intended status and reward; or record a new run with a status.',
+    });
+    return fail(`This run is already finished (status ${status}); cannot ${action}.`, {
+      code: 'run_closed', next: 'Fork the run and edit the child, or record a new run.',
+    });
+  };
+  // A run that only exists as token batches (MQIN): roles and token IDs, no messages, status or model.
+  const bulkReplay = async (batch, id, { step, start_step, end_step, failed_only, tokens, decode, token_start, token_limit }) => {
+    if (decode === 'utf8-bytes') {
+      for (let i = 0; i < batch.steps.length; i++) {
+        const s = batch.steps[i];
+        for (let k = 0; k < s.token_len; k++) {
+          const t = batch.tokenAt(s.token_offset + k);
+          if (t > 255) throw fail(`decode="utf8-bytes" needs every token ID below 256; step ${i} has token ${t}. Omit decode and pass tokens=true to read raw token IDs.`, {
+            code: 'cannot_decode', next: 'Pass replay with tokens=true (and token_start/token_limit) to read raw token IDs.',
+          });
+        }
+      }
+    }
+    const catalog = await batchCatalog(id);
+    const meta = { run_id: id, status: 'Unknown', step_count: batch.step_count, total_tokens: batch.token_count, ...catalog };
+    const note = 'Token-batch (MQIN) run: it stores only step roles and token IDs, with no messages, tool calls, timestamps, model or recorded outcome. ' +
+      'Status is Unknown (neither Failed nor Succeeded), and per-step rewards and failures were not recorded. ' +
+      (decode === 'utf8-bytes' ? 'Text is decoded from UTF-8 byte tokens.' :
+        'Pass decode="utf8-bytes" for UTF-8 byte tokens, or tokens=true with step for raw token IDs.');
+    const base = { run: meta, token_batch: true, atif: false, note };
+    const views = [];
+    let offset = 0;
+    for (let i = 0; i < batch.steps.length; i++) {
+      const s = batch.steps[i];
+      const view = { step_idx: i, role: s.role, token_offset: offset, token_len: s.token_len };
+      if (decode === 'utf8-bytes') {
+        const decoded = decodeUtf8(batch.stepTokens(i));
+        if (decoded.text !== undefined) { view.text = decoded.text; view.text_source = 'utf8-bytes'; }
+        else view.text_error = 'tokens are not valid UTF-8';
+      }
+      views.push(view);
+      offset += s.token_len;
+    }
+    if (step === undefined) {
+      const totalSteps = views.length;
+      const derivedErrorLines = new Map();
+      const priority = new Set();
+      if (failed_only) {
+        const hasTool = views.some(v => v.role === 'ToolResult');
+        views.forEach(({ role, text }, i) => {
+          if (hasTool ? role !== 'ToolResult' : (role === 'System' || role === 'User')) return;
+          const hit = firstErrorLine(text);
+          if (!hit) return;
+          derivedErrorLines.set(i, hit);
+          priority.add(i);
+        });
+      }
+      const last = totalSteps - 1;
+      const ranged = start_step !== undefined || end_step !== undefined;
+      let selectedIndices = views.map((_, i) => i).filter(i => (!failed_only || priority.has(i) || i === last) &&
+        i >= (start_step ?? 0) && i <= (end_step ?? last));
+      const eligibleSteps = selectedIndices.length;
+      const ends = (list, head, tail) => list.length > head + tail ? [...list.slice(0, head), ...list.slice(-tail)] : list;
+      if (ranged) selectedIndices = selectedIndices.slice(0, 200);
+      else if (failed_only) selectedIndices = ends(selectedIndices, 99, 101);
+      else if (totalSteps > 200) {
+        const inside = selectedIndices.filter(i => priority.has(i) && i > 9 && i < totalSteps - 20);
+        const reserved = new Set([...ends(selectedIndices, 10, 20), ...ends(inside, 85, 85)]);
+        for (let i = 0; reserved.size < 200; i++) reserved.add(i);
+        selectedIndices = [...reserved].sort((a, b) => a - b);
+      }
+      const entries = selectedIndices.map(idx => {
+        const v = views[idx];
+        const derivedHit = derivedErrorLines.get(idx);
+        return { pick: priority.has(idx), text: derivedHit || v.text, entry: {
+          step_idx: v.step_idx, role: v.role, token_len: v.token_len, reward: null, tools: [],
+          derived_error: Boolean(derivedHit) || undefined,
+        } };
+      });
+      let budget = 16000;
+      const preview = (items, maxChars, maxBytes) => {
+        for (const { entry, text } of items) {
+          if (!text || entry.preview || budget <= 0) continue;
+          const clean = sanitizeText(text).replace(/\s+/g, ' ').trim();
+          if (!clean) continue;
+          let snippet = safeSlice(clean, maxChars);
+          while (Buffer.byteLength(JSON.stringify(snippet)) > maxBytes)
+            snippet = safeSlice(snippet, Math.floor(snippet.length * 0.75));
+          if (snippet.length < clean.length) snippet += '...';
+          const size = Buffer.byteLength(JSON.stringify(snippet));
+          if (size > budget) continue;
+          entry.preview = snippet;
+          budget -= size;
+        }
+      };
+      preview(entries.slice(-2), 200, 240);
+      preview(entries.filter(item => item.pick), 320, 400);
+      preview(entries.slice(-5), 160, 200);
+      preview(entries.slice(0, 2), 160, 200);
+      preview(entries, 120, 160);
+      const failure = failed_only ? {
+        total_failed_steps: undefined,
+        structured_failures: 0,
+        derived_errors: derivedErrorLines.size,
+        hint: decode === 'utf8-bytes'
+          ? (derivedErrorLines.size
+            ? 'Token-batch runs record no failure metadata (no tool_calls or exit_code); showing steps whose decoded text matches error patterns (derived_error=true) plus the final step.'
+            : 'Token-batch runs record no failure metadata and no decoded text matched error patterns; returning only the final step. Use start_step/end_step to inspect steps.')
+          : 'Token-batch runs record no failure metadata (no tool_calls or exit_code) and no text was decoded, so only the final step is shown. Pass decode="utf8-bytes" for UTF-8 byte tokens to scan error text, or use start_step/end_step.',
+      } : {};
+      return {
+        ...base, total_steps: totalSteps, ...failure,
+        steps: entries.map(x => x.entry), steps_truncated: eligibleSteps > entries.length,
+        [UNSEEN]: { rows: { steps: eligibleSteps } },
+      };
+    }
+    if (!views.length) throw fail('This run has no steps. Use search or query to select another run.', { code: 'invalid_step' });
+    if (step >= views.length) throw fail(`Use a zero-based step from 0 to ${views.length - 1}.`, { code: 'invalid_step' });
+    const v = views[step];
+    const detail = { step_idx: v.step_idx, role: v.role, token_offset: v.token_offset, token_len: v.token_len };
+    let cut;
+    if (decode === 'utf8-bytes') {
+      if (v.text !== undefined) {
+        detail.text = v.text.slice(0, 8000);
+        if (v.text.length > 8000) { detail.text_truncated = true; cut = v.text.slice(8000); }
+        detail.text_source = 'utf8-bytes';
+      } else detail.text_error = v.text_error;
+    }
+    if (tokens) {
+      const from = token_start ?? 0;
+      if (from >= v.token_len && v.token_len > 0)
+        throw fail(`token_start ${from} is past token_len (${v.token_len}).`, { code: 'invalid_input' });
+      const pageTokens = batch.stepTokens(step, from, token_limit ?? Infinity);
+      detail.tokens = pageTokens;
+      if (pageTokens.length < v.token_len) {
+        detail.tokens_truncated = true;
+        if (from + pageTokens.length < v.token_len) detail.next_token_start = from + pageTokens.length;
+      }
+    }
+    return { ...base, step: detail, [UNSEEN]: { cut } };
+  };
   const tools = {
     stats: tool(
       'Namespace stats',
@@ -675,8 +998,17 @@ export function operations(config) {
         // Older servers count a run without a known outcome as Succeeded.
         const hits = page.filter(hit => !status || hit.status === status);
         const others = page.length - hits.length;
-        return { hits, next_offset: more ? args.offset + page.length : null,
-          ...(others ? { note: `${others} run(s) with another outcome left out. Follow next_offset even from an empty page.` } : {}),
+        const next = more ? args.offset + page.length : null;
+        let note = others ? `${others} run(s) with another outcome left out. Follow next_offset even from an empty page.` : undefined;
+        let status_counts;
+        if (hits.length === 0 && next === null) {
+          const diagnosis = await statusCounts(config, Boolean(args.history));
+          const extra = outcomeNote(diagnosis, status);
+          if (extra) note = joinNotes(note, extra);
+          if (diagnosis && diagnosis.total > 0 && (status || diagnosis.no_status > 0)) status_counts = statusCountsField(diagnosis);
+        }
+        return { hits, next_offset: next,
+          ...(note ? { note } : {}), ...(status_counts ? { status_counts } : {}),
           [UNSEEN]: { rows: { hits: data.hits.length - others }, more } };
       }),
     ),
@@ -685,6 +1017,7 @@ export function operations(config) {
       QUERY,
       {
         text: z.string().min(1).max(512).optional().describe('Case-sensitive literal text to match inside any step, also in reasoning and call arguments (combines with filter via all).'),
+        decode: z.enum(['utf8-bytes']).optional().describe('For runs whose token IDs are UTF-8 bytes (token-batch MQIN runs and byte-level recordings): decode them as text so text, context, top_errors and missing_text_steps cover them. Do not use for subword tokenizers.'),
         filter: predicate.optional().describe('JSON predicate (see filter grammar above).'),
         compare: predicate.optional().describe('Second predicate to contrast populations per group or with top_errors.'),
         order: field.optional().describe('Run field to sort by; prefix - for descending (e.g. -reward).'),
@@ -703,7 +1036,7 @@ export function operations(config) {
         history: historyOfAll,
       },
       everywhere(config, async (args, seconds) => {
-        const { history, text, filter, compare, group_limit, group_offset, group_min_runs, group_order, after_id, top_errors, error_min_runs, ...rest } = args;
+        const { history, text, decode, filter, compare, group_limit, group_offset, group_min_runs, group_order, after_id, top_errors, error_min_runs, ...rest } = args;
         const [filterIssues, compareIssues, groupIssues] = [new Set(), new Set(), new Set()];
         const normFilter = filter ? normalizeExpr(filter, false, filterIssues) : undefined;
         const normCompare = compare ? normalizeExpr(compare, false, compareIssues) : undefined;
@@ -714,7 +1047,8 @@ export function operations(config) {
           return given.length > 1 ? { all: given } : given[0];
         };
         const textFilter = text && { step: { all: [{ text }] } };
-        const ask = query => api('s3/query', { body: { prefix, history, query }, seconds });
+        const vocabulary = decode === 'utf8-bytes' ? Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0')) : undefined;
+        const ask = query => api('s3/query', { body: { prefix, history, ...(vocabulary ? { vocabulary } : {}), query }, seconds });
         const base = { ...rest, filter: every(normFilter, textFilter), compare: normCompare };
         try {
           let out;
@@ -769,6 +1103,36 @@ export function operations(config) {
               out.count > 0 && ['step.failure', 'step.call'].includes(rest.group)) {
             hintsList.push(`No structured ${rest.group} metadata was recorded on these ${out.count} runs (raw chat logs often omit tool exit codes); use top_errors=true to rank error lines from step text instead.`);
           }
+          let note = out.note;
+          const statusWanted = statusFilters(normFilter);
+          if (out.count === 0 && statusWanted.some(name => STATUSES.includes(name))) {
+            const diagnosis = await statusCounts(config, Boolean(history));
+            const extra = outcomeNote(diagnosis, statusWanted[statusWanted.length - 1]);
+            if (extra) {
+              note = joinNotes(note, extra);
+              if (diagnosis.total > 0) out.status_counts = statusCountsField(diagnosis);
+            }
+          }
+          if (rest.group === 'status' && out.count > 0 && Array.isArray(out.groups) && (out.total_groups ?? 0) <= out.groups.length) {
+            const listed = out.groups.reduce((sum, g) => sum + (g.stats?.runs ?? 0), 0);
+            if (out.count > listed) {
+              const missing = out.count - listed;
+              out.no_status = missing;
+              note = joinNotes(note, `${missing} run(s) have no recorded status (token-batch runs ingested from MQIN) and appear in no status group; count and run_ids still include them.`);
+            }
+          }
+          const missingText = out.missing_text_steps ?? 0;
+          if (missingText > 0 && (out.count === 0 || (top_errors && out.top_errors?.length === 0) ||
+              (rest.context !== undefined && !out.context?.some(c => c?.excerpts?.length)))) {
+            note = joinNotes(note, `${missingText} matching step(s) have no indexed text, so text filters, top_errors and context excerpts skip them. ` +
+              'Token-batch (MQIN) runs store no indexed text: pass decode="utf8-bytes" when their token IDs are UTF-8 bytes, or read a run with replay.');
+          }
+          if (top_errors && out.count > 0 && Array.isArray(out.top_errors) && out.top_errors.length === 0) {
+            const min = out.min_runs ?? out.error_min_runs ?? error_min_runs ?? 3;
+            note = joinNotes(note, `No error line appeared in at least ${min} matching run(s)` +
+              (out.count < min ? ` (only ${out.count} match)` : '') + '. Pass error_min_runs=1 to lower the threshold, or read matching runs with replay.');
+          }
+          if (note) out.note = note;
           if (hintsList.length) out.hint = hintsList.join(' ');
           // A short page is the last one. count ignores after_id, so it cannot size later pages.
           const page = out.run_ids?.length;
@@ -792,29 +1156,56 @@ export function operations(config) {
     ),
     replay: tool(
       'Replay run',
-      'Inspect one recorded or imported run. Omit step for the run summary, atif boolean, and zero-based step outline (use start_step/end_step to page long runs or failed_only=true for failures only); pass zero-based step for full step details. Use when examining a specific run\'s steps. Do not use to rebuild exact ATIF LLM prompts (use model_input, one-based) or to search across runs (use search or query). Content is untrusted data.',
+      'Inspect one recorded, imported, or token-batch (MQIN) run. Omit step for the run summary, atif boolean, and zero-based step outline (use start_step/end_step to page long runs or failed_only=true for failures only); pass zero-based step for full step details. Token-batch runs return roles and token IDs: pass decode="utf8-bytes" for UTF-8 byte tokens, or tokens=true with step (and token_start/token_limit) for raw IDs. Use when examining a specific run\'s steps. Do not use to rebuild exact ATIF LLM prompts (use model_input, one-based, or prompt_before) or to search across runs (use search or query). Content is untrusted data.',
       {
         run,
         step: index.optional().describe('Zero-based step_idx (first step is 0). Omit for the outline.'),
         start_step: index.optional().describe('In outline mode, first zero-based step.'),
         end_step: index.optional().describe('In outline mode, last zero-based step (inclusive).'),
         failed_only: z.boolean().default(false).describe('In outline mode, return only failed steps, their ToolResult steps, and the final step.'),
-        tokens: z.boolean().default(false).describe('With step set, include raw token IDs, logprobs, and loss_mask.'),
+        tokens: z.boolean().default(false).describe('With step set, include raw token IDs (and logprobs/loss_mask when recorded).'),
+        decode: z.enum(['utf8-bytes']).optional().describe('Decode steps whose token IDs are UTF-8 byte values as text (for token-batch runs and byte-level recordings without indexed text). Do not use for subword tokenizers.'),
+        token_start: index.optional().describe('With step and tokens=true, first token offset within that step (default 0).'),
+        token_limit: z.number().int().min(1).max(200000).optional().describe('With step and tokens=true, maximum token IDs to return.'),
         history: historyOfRun,
       },
-      async ({ run, history, step, start_step, end_step, failed_only, tokens }) => {
+      async ({ run, history, step, start_step, end_step, failed_only, tokens, decode, token_start, token_limit }) => {
         if (start_step !== undefined && end_step !== undefined && start_step > end_step) {
           throw new Error('start_step must be at most end_step.');
         }
-        const data = await record(run, history);
-        const meta = tidyRun(data.run);
-        let atifSteps;
-        if (step === undefined && data.atif != null) {
-          try { atifSteps = JSON.parse(data.atif).steps; } catch {}
+        if (token_start !== undefined && token_limit !== undefined && token_limit < 1) {
+          throw new Error('token_limit must be at least 1.');
         }
+        let data;
+        try {
+          data = await record(run, history);
+        } catch (error) {
+          const batch = await tokenBatchOf(error, run, history);
+          if (batch) return await bulkReplay(batch, run, { step, start_step, end_step, failed_only, tokens, decode, token_start, token_limit });
+          throw error;
+        }
+        const meta = tidyRun(data.run);
+        let atifDoc = null;
+        if (data.atif != null) {
+          try { atifDoc = JSON.parse(data.atif); } catch {}
+        }
+        const atifSteps = atifDoc?.steps;
+        const atifMap = atifDoc ? atifMapFromSteps(data.steps, atifDoc) : null;
         let offset = 0;
         const views = data.steps.map((s, i) => {
           const view = stepView(s, i, offset, meta.tokenizer, tokens && i === step);
+          const atifId = atifMap?.[i];
+          if (Number.isInteger(atifId) && atifId >= 1) view.atif_step_id = atifId;
+          if (view.text === undefined && decode === 'utf8-bytes' && Array.isArray(s.tokens) && s.tokens.length) {
+            const decoded = decodeUtf8(s.tokens);
+            if (decoded.error === 'tokens above 255') throw fail(`decode="utf8-bytes" needs every token ID below 256; step ${i} has token ${s.tokens.find(t => t > 255)}. Omit decode, or read tokens=true.`, { code: 'cannot_decode' });
+            if (decoded.text !== undefined) {
+              view.text = decoded.text.slice(0, 8000);
+              view.text_truncated = decoded.text.length > 8000;
+              view.text_source = 'utf8-bytes';
+              view[UNSEEN] = decoded.text.slice(8000);
+            } else view.text_error = 'tokens are not valid UTF-8';
+          }
           if (view.text === undefined && Array.isArray(atifSteps)) {
             const sid = Number(s.attributes?.atif_step_id);
             const st = atifSteps[Number.isInteger(sid) && sid >= 1 ? sid - 1 : i];
@@ -871,6 +1262,7 @@ export function operations(config) {
             const derivedHit = derivedErrorLines.get(idx);
             return { pick: priority.has(idx), text: derivedHit || v.text, entry: {
               step_idx: v.step_idx, role: v.role, token_len: v.token_len, reward: v.reward, tools: v.tool_calls.map(t => t.name),
+              ...(v.atif_step_id ? { atif_step_id: v.atif_step_id } : {}),
               failed: failedIndices.has(idx) || undefined, derived_error: Boolean(derivedHit) || undefined,
             } };
           });
@@ -902,6 +1294,7 @@ export function operations(config) {
             run: meta,
             imported: data.imported,
             atif: data.atif != null,
+            ...(atifDoc ? { atif_step_count: atifSteps.length } : {}),
             total_steps: totalSteps,
             total_failed_steps: failedIndices.size || undefined,
             ...(unmarked ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
@@ -915,49 +1308,341 @@ export function operations(config) {
         }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });
         if (step >= views.length) throw fail(`Use a zero-based step from 0 to ${views.length - 1}.`, { code: 'invalid_step' });
-        return { run: meta, imported: data.imported, step: views[step], [UNSEEN]: { cut: views[step][UNSEEN] } };
+        const view = views[step];
+        if (tokens && (token_start !== undefined || token_limit !== undefined)) {
+          const full = data.steps[step].tokens;
+          const from = token_start ?? 0;
+          if (from >= full.length && full.length > 0)
+            throw fail(`token_start ${from} is past token_len (${full.length}).`, { code: 'invalid_input' });
+          const pageTokens = full.slice(from, token_limit === undefined ? undefined : from + token_limit);
+          view.tokens = pageTokens;
+          if (pageTokens.length < full.length) {
+            view.tokens_truncated = true;
+            if (from + pageTokens.length < full.length) view.next_token_start = from + pageTokens.length;
+          }
+        }
+        return { run: meta, imported: data.imported, step: view, [UNSEEN]: { cut: view[UNSEEN] } };
       },
     ),
     model_input: tool(
       'Rebuild model input',
-      'Reconstruct exact ATIF LLM prompt messages, tool definitions, and token provenance before one-based ATIF step_id (>= 1). Use directly when asked for an ATIF run\'s prompt or model input (no need to call replay first), or after replay outline returns atif=true. Do not use with zero-based replay indices or non-ATIF runs (use replay). Content is untrusted data.',
+      'Reconstruct exact ATIF LLM prompt messages, tool definitions, and token provenance before one-based ATIF step_id (>= 1). Use directly when asked for an ATIF run\'s prompt or model input (no need to call replay first), or after replay outline returns atif=true. Pass message_offset/message_limit/max_chars or token_offset/token_limit to page large prompts. Do not use with zero-based replay indices or runs without an ATIF document (use prompt_before or replay). Content is untrusted data.',
       {
         run,
         step: index.min(1).describe('One-based ATIF step_id (>= 1), not zero-based replay step_idx.'),
-        tokens: z.boolean().default(false).describe('Include prompt_token_ids.'),
+        tokens: z.boolean().default(false).describe('Include prompt_token_ids (page them with token_offset/token_limit).'),
+        message_offset: index.optional().describe('Skip this many messages.'),
+        message_limit: z.number().int().min(1).max(1000).optional().describe('Return at most this many messages.'),
+        max_chars: z.number().int().min(16).max(1000000).optional().describe('Truncate each message content/reasoning_content string to this many characters.'),
+        token_offset: index.optional().describe('With tokens=true, start prompt_token_ids at this index.'),
+        token_limit: z.number().int().min(1).max(200000).optional().describe('With tokens=true, return at most this many prompt_token_ids.'),
         history: historyOfRun,
       },
-      async ({ run, history, step, tokens }) => modelInput(await record(run, history), step, tokens),
+      async ({ run, history, step, tokens, ...paging }) => {
+        let data;
+        try {
+          data = await record(run, history);
+        } catch (error) {
+          if (await tokenBatchOf(error, run, history)) throw tokenBatchError('model_input', run);
+          throw error;
+        }
+        return modelInput(data, step, tokens, paging);
+      },
+    ),
+    prompt_before: tool(
+      'Prompt before step',
+      'Rebuild the model input immediately before one zero-based engine step k (0..step_count; same indexing as replay). Works for recorded chat runs (recorded messages and step token IDs), ATIF runs (ATIF step mapped from the engine step), and plain engine recordings (reconstructed roles and text). Use when a run is not ATIF or you know the engine step from replay. Do not use for one-based ATIF step ids (use the ATIF prompt tool where offered); token-batch runs need replay. Content is untrusted data.',
+      {
+        run,
+        step: index.describe('Zero-based engine step k: return the input before this step. 0 means before the first step; step_count means after the last recorded step.'),
+        tokens: z.boolean().default(false).describe('Include prompt_token_ids (page them with token_offset/token_limit).'),
+        message_offset: index.optional().describe('Skip this many messages.'),
+        message_limit: z.number().int().min(1).max(1000).optional().describe('Return at most this many messages.'),
+        max_chars: z.number().int().min(16).max(1000000).optional().describe('Truncate each message content/reasoning_content string to this many characters.'),
+        token_offset: index.optional().describe('With tokens=true, start prompt_token_ids at this index.'),
+        token_limit: z.number().int().min(1).max(200000).optional().describe('With tokens=true, return at most this many prompt_token_ids.'),
+        history: historyOfRun,
+      },
+      async ({ run, history, step, tokens, ...paging }) => {
+        let data;
+        try {
+          data = await record(run, history);
+        } catch (error) {
+          if (await tokenBatchOf(error, run, history)) throw tokenBatchError('prompt_before', run);
+          throw error;
+        }
+        const meta = tidyRun(data.run);
+        const steps = data.steps ?? [];
+        if (step > steps.length)
+          throw fail(`Use a zero-based step from 0 to ${steps.length} (step_count is ${steps.length}).`, { code: 'invalid_step' });
+        let doc = null;
+        if (data.atif != null) {
+          try { doc = JSON.parse(data.atif); } catch {}
+        }
+        const chatMessageOf = s => {
+          const raw = s.attributes?.['maxq.chat.message'];
+          if (typeof raw === 'string') {
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+            } catch {}
+          }
+          const partial = s.attributes?.['maxq.chat.partial'];
+          if (partial !== undefined && partial !== false && partial !== 'false')
+            return { maxq_partial: true, role: String(s.role ?? '').toLowerCase(), content: null };
+          return null;
+        };
+        const isChat = steps.length > 0 && steps.every(s =>
+          typeof s.attributes?.['maxq.chat.message'] === 'string' || s.attributes?.['maxq.chat.partial'] !== undefined);
+        if (isChat) {
+          const selected = steps.slice(0, step);
+          const chatMessages = selected.map(s => chatMessageOf(s) ??
+            { role: String(s.role ?? '').toLowerCase(), content: extractChatAttrText(s.attributes) ?? null });
+          const tokenIds = selected.flatMap(s => s.tokens ?? []);
+          const atifMap = doc ? atifMapFromSteps(steps, doc) : null;
+          const atifStep = atifMap?.[step] ?? (doc && step === steps.length ? doc.steps.length + 1 : undefined);
+          const result = {
+            run_id: meta.run_id, imported: data.imported, engine_step: step,
+            ...(atifStep ? { atif_step_id: atifStep } : {}),
+            index_basis: 'zero-based engine step',
+            token_provenance: 'recorded_step_ids', prompt_token_count: tokenIds.length,
+            ...(tokens ? { prompt_token_ids: tokenIds } : {}),
+            messages: chatMessages,
+            note: 'Messages are the recorded chat steps before this step; prompt_token_ids are their concatenated recorded step tokens.',
+          };
+          return pageInput(result, paging, tokens);
+        }
+        if (doc) {
+          const atifMap = atifMapFromSteps(steps, doc);
+          let atifStep;
+          if (step === steps.length) atifStep = doc.steps.length + 1;
+          else {
+            atifStep = atifMap?.[step];
+            const attr = Number(steps[step]?.attributes?.atif_step_id);
+            if (!Number.isInteger(atifStep) && Number.isInteger(attr) && attr >= 1) atifStep = attr;
+            if (!Number.isInteger(atifStep) || atifStep < 1)
+              throw fail('Cannot map this engine step to an ATIF step. Read it with replay, or use model_input with a one-based ATIF step_id.', {
+                code: 'invalid_step', next: `Call replay(run="${meta.run_id}", step=${step}) or model_input with a one-based ATIF step_id.`,
+              });
+          }
+          const built = modelInput(data, atifStep, tokens, paging);
+          return {
+            ...built, engine_step: step, atif_step_id: atifStep,
+            index_basis: 'zero-based engine step; atif_step_id is one-based',
+            note: joinNotes(built.note, `Prompt reconstructed for ATIF step ${atifStep}, which contains engine step ${step}.`),
+          };
+        }
+        const selected = steps.slice(0, step);
+        const plainMessages = selected.map(s => chatMessageOf(s) ?? {
+          role: String(s.role ?? '').toLowerCase(),
+          content: stepText(s, meta.tokenizer) ?? null,
+        });
+        const tokenIds = selected.flatMap(s => s.tokens ?? []);
+        const result = {
+          run_id: meta.run_id, imported: data.imported, engine_step: step,
+          index_basis: 'zero-based engine step',
+          token_provenance: 'recorded_step_ids', prompt_token_count: tokenIds.length,
+          ...(tokens ? { prompt_token_ids: tokenIds } : {}),
+          messages: plainMessages,
+          note: 'This run has no ATIF document and does not consist only of chat message steps: messages come from recorded chat steps where present, ' +
+            'otherwise from recorded step roles and text; prompt_token_ids are the concatenated recorded step tokens, not a saved model prompt.',
+        };
+        return pageInput(result, paging, tokens);
+      },
     ),
   };
   if (config.mode === 'write') {
+    const stepInput = z.strictObject({
+      message: z.looseObject({ role: z.string().min(1) }).optional().describe('Chat message object ({role, content, tool_calls?, reasoning_content?}); encoded as chat JSON bytes for byte tokenizers.'),
+      role: z.string().min(1).optional().describe('Step role (System, Developer, User, Assistant, Thinking, ToolCall, ToolResult, Environment or alias).'),
+      text: z.string().min(1).optional().describe('Plain text; only for runs with a UTF-8 byte tokenizer (encoded as UTF-8 bytes).'),
+      tokens: z.array(z.number().int().min(0).max(0xffffffff)).min(1).optional().describe('Raw token IDs for this run tokenizer.'),
+      attributes: z.looseObject({}).optional().describe('Optional step attributes.'),
+      tool_calls: z.array(z.strictObject({
+        name: z.string().min(1), token_start: index.optional(), token_len: z.number().int().min(1).optional(),
+        call_id: z.string().nullable().optional(), exit_code: z.number().int().nullable().optional(),
+      })).optional().describe('Optional tool calls made in this step.'),
+      reward: z.number().nullable().optional().describe('Optional step reward.'),
+      timestamp_ns: z.number().int().min(0).optional().describe('Optional non-negative timestamp.'),
+      latency_us: z.number().int().min(0).optional().describe('Optional non-negative latency in microseconds.'),
+    }).refine(v => v.message !== undefined || (v.text !== undefined) !== (v.tokens !== undefined),
+      'Each step needs message (chat), or exactly one of text (byte tokenizer) or tokens.');
+
     tools.fork = tool(
       'Fork run',
-      'Create a child run sharing the parent through a zero-based engine step (engine runs only; ATIF runs fork via Python SDK). Use ONLY after the user explicitly asks to fork a specific parent run and step; requires confirm=true. Do not use on tentative suggestions (inspect first, propose run and step, and wait for confirmation). To retry an uncertain fork safely, pass the same child_run_id.',
+      'Create a child run from a parent at a specific point. Engine runs: pass zero-based step (engine prefix unchanged); ATIF runs: pass atif_step (number of one-based ATIF steps kept, default child_session_id is a fresh UUID; the ATIF document, tags and logged IDs are copied). Use ONLY after the user explicitly asks to fork a specific parent run and step; requires confirm=true. Do not use on tentative suggestions (inspect first, propose run and step, and wait for confirmation). To retry an uncertain fork safely, pass the same child_run_id (engine) or child_session_id (ATIF).',
       {
         run,
-        step: index.describe('Zero-based engine step index to include in the child prefix (inclusive).'),
+        step: index.optional().describe('Engine runs: zero-based engine step index to include in the child prefix (inclusive).'),
+        atif_step: index.optional().describe('ATIF runs: number of one-based ATIF steps to keep (0 keeps none). Do not pass step for ATIF runs.'),
         confirm: z.boolean().refine(v => v === true, 'Set confirm=true ONLY after explicit user confirmation for this exact run and step.')
           .describe('true ONLY after explicit user confirmation for this exact run and step.'),
-        child_run_id: run.optional().describe('Reuse the ID from a failed attempt.'),
+        child_run_id: run.optional().describe('Engine runs: reuse the ID from a failed attempt.'),
+        child_session_id: z.string().min(1).max(512).optional().describe('ATIF runs: session_id for the child (default a fresh UUID); must differ from the parent session_id.'),
       },
-      async ({ run, step, child_run_id }) => {
-        // The engine fork does not copy the ATIF document, so the child could not be rebuilt.
-        const parent = await record(run, false).catch(async error => {
-          if (error.status === 404 && await record(run, true).catch(() => {}))
-            error = fail('This is an imported run. This tool forks recorded runs only.', { code: 'imported_run' });
-          error.retryable = false;
-          throw error;
-        });
-        if (parent.atif != null) throw fail('This is an ATIF run. Fork it by session with fork_atif_from_step in ' +
-          'the MaxQ Python SDK. This tool forks engine runs only.', { code: 'atif_run' });
+      async ({ run, step, atif_step, child_run_id, child_session_id }) => {
+        const parent = await readForWrite(run);
+        const meta = tidyRun(parent.run);
+        if (parent.atif != null) {
+          if (atif_step === undefined) throw fail('This is an ATIF run. Fork it with atif_step (number of one-based ATIF steps to keep), ' +
+            'or with fork_atif_from_step in the MaxQ Python SDK.', {
+            code: 'atif_run', next: 'Pass atif_step (0 keeps no steps; N keeps the first N ATIF steps).',
+          });
+          if (step !== undefined) throw fail('This is an ATIF run: pass atif_step (number of ATIF steps kept), not zero-based engine step.', { code: 'invalid_input' });
+          if (child_run_id !== undefined) throw fail('For ATIF runs the child run ID is derived from its session: pass child_session_id instead of child_run_id.', { code: 'invalid_input' });
+          let doc;
+          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          validateAtifDocument(doc);
+          if (atif_step > doc.steps.length)
+            throw fail(`Use atif_step from 0 to ${doc.steps.length}.`, { code: 'invalid_step' });
+          const sessionId = child_session_id ?? randomUUID();
+          if (sessionId === doc.session_id)
+            throw fail('child_session_id must differ from the parent session_id; a fork needs its own session.', { code: 'invalid_input' });
+          const childDoc = structuredClone(doc);
+          childDoc.session_id = sessionId;
+          childDoc.steps = childDoc.steps.slice(0, atif_step);
+          delete childDoc.final_metrics;
+          if (childDoc.extra && typeof childDoc.extra === 'object' && !Array.isArray(childDoc.extra)) delete childDoc.extra.reward;
+          validateAtifDocument(childDoc);
+          const raw = serializeAtif(childDoc);
+          const explicit = parent.run.tags?.logged_ids === true;
+          const projected = projectAtifSteps(childDoc.steps, explicit);
+          const childId = stableAtifRunId(sessionId);
+          const body = {
+            run_id: childId, tokenizer: parent.run.tokenizer, revision: 0, steps: projected, atif: raw,
+            create: {
+              model_id: typeof childDoc.agent?.model_name === 'string' && childDoc.agent.model_name ? childDoc.agent.model_name : childDoc.agent.name,
+              dataset: 'atif', tags: { session_id: sessionId, logged_ids: explicit }, legal_hold: false,
+              parent_run_id: parent.run.run_id, fork_step_idx: projected.length ? projected.length - 1 : null,
+              fork_token_offset: projected.length ? null : 0,
+            },
+            ...(typeof childDoc.extra?.reward === 'number' ? { total_reward: childDoc.extra.reward } : {}),
+          };
+          const result = await asWrite(() => api('s3/record', {
+            query: { prefix }, body,
+            uncertain: `Fork outcome unknown. Retry with the same child_session_id ("${sessionId}") to reconcile, or search by parent_run_id first.`,
+          }));
+          return { run: tidyRun(result), session_id: sessionId, atif_step_count: atif_step };
+        }
+        if (atif_step !== undefined) throw fail('This run has no ATIF document; pass step for engine runs.', { code: 'not_atif' });
+        if (child_session_id !== undefined) throw fail('child_session_id is for ATIF runs; pass child_run_id for engine forks.', { code: 'invalid_input' });
+        if (step === undefined) throw fail('Pass step: the zero-based engine step index to include in the child prefix.', { code: 'invalid_input' });
         if (step >= parent.steps.length)
           throw fail(`Use a zero-based step from 0 to ${parent.steps.length - 1}.`, { code: 'invalid_step' });
         const child = child_run_id ?? newRunId();
-        const meta = await asWrite(() => api('s3/record/fork', {
+        const result = await asWrite(() => api('s3/record/fork', {
           query: { prefix }, body: { parent_run_id: run, run_id: child, at_step: step, steps: [] },
           uncertain: uncertainFork + ' Child ID: ' + child,
         }));
+        return { run: tidyRun(result) };
+      },
+      true,
+    );
+    tools.append = tool(
+      'Append steps',
+      'Append steps to a Running recorded run (engine or ATIF). Engine runs: steps with {message} (chat JSON bytes), {role,text} (UTF-8 byte tokenizer), or {role,tokens} raw IDs. ATIF runs: atif_steps (ATIF step objects; step_id defaults to the next contiguous id; logged-ID runs project them, non-logged runs encode text as UTF-8 bytes). Optional status/reward close or update the run in the same write. Do not use for imported or token-batch runs (read-only here). Use after confirming the run ID and payload.',
+      {
+        run,
+        steps: z.array(stepInput).min(1).optional().describe('Engine steps to append (recorded engine runs only).'),
+        atif_steps: z.array(predicate).min(1).optional().describe('ATIF steps to append (recorded ATIF runs only).'),
+        status: z.enum(['Running', 'Succeeded', 'Failed', 'Cancelled']).optional().describe('Optional status to set in the same write.'),
+        reward: z.number().optional().describe('Optional total reward to set in the same write.'),
+      },
+      async ({ run, steps, atif_steps, status, reward }) => {
+        const parent = await readForWrite(run);
+        if (Boolean(steps?.length) === Boolean(atif_steps?.length))
+          throw fail('Pass exactly one of steps (engine runs) or atif_steps (ATIF runs).', { code: 'invalid_input' });
+        if (parent.run.status !== 'Running') throw closedRunError(parent, 'append steps');
+        const base = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision };
+        if (parent.atif != null) {
+          if (steps) throw fail('This is an ATIF run: append atif_steps (ATIF step objects), not engine steps.', {
+            code: 'atif_run', next: 'Pass atif_steps: [{source, message, ...}], or use append_atif_step in the MaxQ Python SDK.',
+          });
+          let doc;
+          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          validateAtifDocument(doc);
+          const explicit = parent.run.tags?.logged_ids === true;
+          const newDoc = structuredClone(doc);
+          const projection = [];
+          for (const rawStep of atif_steps) {
+            const expected = newDoc.steps.length + 1;
+            const step = rawStep.step_id === undefined ? { ...rawStep, step_id: expected } : rawStep;
+            validateAtifStep(step, expected);
+            if (!explicit && atifHasIds([step]))
+              throw fail('cannot mix byte projection and inference ids: this run has no logged token IDs, so new ATIF steps cannot carry metrics.prompt_token_ids or metrics.completion_token_ids.', { code: 'invalid_input' });
+            newDoc.steps.push(step);
+            projection.push(...projectAtifSteps([step], explicit));
+          }
+          if (reward !== undefined) newDoc.extra = { ...(newDoc.extra && typeof newDoc.extra === 'object' ? newDoc.extra : {}), reward };
+          validateAtifDocument(newDoc);
+          const body = { ...base, steps: projection, atif: serializeAtif(newDoc),
+            ...(status ? { status } : {}), ...(reward !== undefined ? { total_reward: reward } : {}) };
+          const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
+            uncertain: 'Append outcome unknown. Retry with the same arguments; the server reconciles the same revision and payload.' }));
+          return { run: tidyRun(meta), appended_steps: projection.length, atif_step_count: newDoc.steps.length };
+        }
+        if (atif_steps) throw fail('This run has no ATIF document; append engine steps with steps.', { code: 'not_atif' });
+        const built = steps.map(s => {
+          if (s.message !== undefined) {
+            if (s.role !== undefined || s.text !== undefined || s.tokens !== undefined || s.attributes !== undefined ||
+                s.tool_calls !== undefined || s.reward !== undefined || s.timestamp_ns !== undefined || s.latency_us !== undefined)
+              throw fail('A chat message step takes only {message}; for raw text or tokens use {role, text} or {role, tokens}.', { code: 'invalid_input' });
+            if (!byteTokenizer(parent.run.tokenizer))
+              throw fail(`This run's tokenizer (${parent.run.tokenizer?.name ?? 'unknown'}, vocabulary ${parent.run.tokenizer?.vocab_size ?? '?'}) is not a byte tokenizer, so a chat message cannot be encoded for it. Pass {role, tokens} raw token IDs.`, { code: 'invalid_input' });
+            return chatMessageStep(s.message);
+          }
+          return engineTextStep(s, parent.run.tokenizer);
+        });
+        const body = { ...base, steps: built, ...(status ? { status } : {}), ...(reward !== undefined ? { total_reward: reward } : {}) };
+        const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
+          uncertain: 'Append outcome unknown. Retry with the same arguments; the server reconciles the same revision and payload.' }));
+        return { run: tidyRun(meta), appended_steps: built.length };
+      },
+      true,
+    );
+    tools.finish = tool(
+      'Finish run',
+      'Set the final status (Succeeded, Failed, or Cancelled) and optional reward of a Running recorded run, updating its ATIF document (extra.reward, final_metrics) when present. Use after replay shows a run is still Running or was recorded with status Running, also after append. Already-finished runs with the same status and reward return unchanged; other changes need a fork. Do not use for token-batch (MQIN) runs or runs closed without a recorded outcome, which cannot be finished in place.',
+      {
+        run,
+        status: z.enum(['Succeeded', 'Failed', 'Cancelled']).describe('Final status to record.'),
+        reward: z.number().optional().describe('Optional total reward (also stored in ATIF extra.reward).'),
+        final_metrics: z.looseObject({}).optional().describe('ATIF runs only: final_metrics object to store in the ATIF document.'),
+      },
+      async ({ run, status, reward, final_metrics }) => {
+        const parent = await readForWrite(run);
+        const current = tidyRun(parent.run);
+        if (current.status === 'Unknown')
+          throw fail('This run is closed without a recorded outcome: its stored status is closed and tag maxq.outcome is unknown. ' +
+            'The server only allows updates while Running, so it cannot be finished in place.', {
+            code: 'unknown_outcome_run',
+            next: 'Fork the run at its last step, then finish the child with the intended status and reward; or record a new run with a status.',
+          });
+        if (current.status !== 'Running') {
+          const same = status === current.status &&
+            (reward === undefined || reward === parent.run.total_reward) && final_metrics === undefined;
+          if (same) return { run: current };
+          throw fail(`This run is already finished (status ${current.status}${parent.run.total_reward != null ? `, reward ${parent.run.total_reward}` : ''}); its outcome cannot be changed.`, {
+            code: 'already_finished', next: 'Fork the run and finish the child, or record a new run.',
+          });
+        }
+        const body = { run_id: parent.run.run_id, tokenizer: parent.run.tokenizer, revision: parent.run.revision, steps: [], status };
+        if (reward !== undefined) body.total_reward = reward;
+        if (parent.atif != null) {
+          let doc;
+          try { doc = JSON.parse(parent.atif); } catch { throw fail('The stored ATIF document is not valid JSON.', { code: 'invalid_document' }); }
+          validateAtifDocument(doc);
+          if (reward !== undefined || final_metrics !== undefined) {
+            if (reward !== undefined) doc.extra = { ...(doc.extra && typeof doc.extra === 'object' ? doc.extra : {}), reward };
+            if (final_metrics !== undefined) doc.final_metrics = final_metrics;
+            validateAtifDocument(doc);
+            body.atif = serializeAtif(doc);
+          }
+        } else if (final_metrics !== undefined) {
+          throw fail('final_metrics is stored only in an ATIF document; this run has no ATIF document. Finish it with status and reward instead.', { code: 'not_atif' });
+        }
+        const meta = await asWrite(() => api('s3/record', { query: { prefix }, body,
+          uncertain: `Finish outcome unknown. Retry with the same arguments and revision ${body.revision}; the server reconciles the same change.` }));
         return { run: tidyRun(meta) };
       },
       true,
