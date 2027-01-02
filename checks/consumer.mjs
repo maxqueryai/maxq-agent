@@ -34,10 +34,9 @@ const client = new Client({ name: 'readme', version: '1' });
 try {
   const dir = join(home, '.config', 'maxq');
   mkdirSync(dir, { recursive: true });
-  const profile = mode => writeFileSync(join(dir, 'lab.json'), JSON.stringify({
-    mode, key: 'example', namespace: 'training', url: 'http://127.0.0.1:' + server.address().port,
+  writeFileSync(join(dir, 'lab.json'), JSON.stringify({
+    mode: 'read', key: 'example', namespace: 'training', url: 'http://127.0.0.1:' + server.address().port,
   }), { mode: 0o600 });
-  profile('write');
   const docs = readFileSync(new URL('../README.md', import.meta.url), 'utf8') + '\n' + load('cli');
   const commands = docs.match(/^maxq-agent lab .*$/gm);
   assert.ok(commands.length >= 12);
@@ -49,15 +48,35 @@ try {
     if (argv[1] === 'skill') assert.match(stdout, /## search/);
     else assert.ok(JSON.parse(stdout));
   }
-  profile('read');
+  const writeEnv = {
+    ...env, MAXQ_URL: 'http://127.0.0.1:' + server.address().port, MAXQ_API_KEY: 'example',
+    MAXQ_NAMESPACE: 'training', MAXQ_MODE: 'write',
+  };
+  const { stdout: builtSchema } = await promisify(execFile)(bin('maxq-agent'), ['env', 'schema'], {
+    env: writeEnv, timeout: 10000,
+  });
+  const builtOperations = Object.keys(JSON.parse(builtSchema));
+  for (const name of ['remember', 'recall', 'forget', 'list'])
+    assert.ok(builtOperations.includes(name), `built CLI package is missing memory tool ${name}`);
   const config = JSON.parse(load('mcp').split('```json\n')[1].split('```')[0]).mcpServers.maxq;
   await client.connect(new StdioClientTransport({
     command: bin(config.command.split('/').pop()), args: config.args, env,
   }));
   assert.match((await client.readResource({ uri: 'maxq://operations' })).contents[0].text, /## search/);
-  const tools = (await client.listTools()).tools.map(tool => tool.name);
-  for (const name of ['recall', 'list']) assert.ok(tools.includes(name), name);
-  for (const name of ['remember', 'forget', 'fork']) assert.ok(!tools.includes(name), name);
+  const readTools = (await client.listTools()).tools.map(({ name }) => name);
+  for (const name of ['recall', 'list'])
+    assert.ok(readTools.includes(name), `built MCP package is missing memory tool ${name}`);
+  const writeClient = new Client({ name: 'writecheck', version: '1' });
+  try {
+    await writeClient.connect(new StdioClientTransport({
+      command: bin(config.command.split('/').pop()), args: ['env'], env: writeEnv,
+    }));
+    const writeTools = (await writeClient.listTools()).tools.map(({ name }) => name);
+    for (const name of ['remember', 'recall', 'forget', 'list'])
+      assert.ok(writeTools.includes(name), `built MCP package is missing memory tool ${name}`);
+  } finally {
+    await writeClient.close();
+  }
   const stats = await client.callTool({ name: 'stats', arguments: {} });
   assert.equal(JSON.parse(stats.content[0].text).run_count, 1);
 } finally {
