@@ -409,6 +409,7 @@ export function memoryTools(config, api, tool, fail, names) {
       const sourceStep = args.source_step ?? null;
       const now = nowMs();
       const expiresAt = args.ttl_s === undefined ? null : now + Math.max(1, Math.round(args.ttl_s * 1000));
+      if (expiresAt !== null && !Number.isSafeInteger(expiresAt)) throw bad(fail, 'ttl_s is too large');
       const digest = sha256(content);
       const group = groupFor(args.kind, subject, digest);
       const records = await groupRecords(api, prefix, group);

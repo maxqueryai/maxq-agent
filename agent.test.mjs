@@ -407,3 +407,44 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.equal(denied.status, 401);
   assert.equal(cli({ ...env, MAXQ_API_KEY: 'not-a-key' }, 'env', 'stats').line, 'tokens remaining: 0');
 });
+
+test('MCP sanitizes trace control characters at every depth and in error text', async t => {
+  const evil = '\x1b[31mRED\x1b[0m\u202eEVIL';
+  let nested = evil;
+  for (let i = 0; i < 16; i++) nested = { next: nested };
+  let tooDeep = evil;
+  for (let i = 0; i < 60; i++) tooDeep = { next: tooDeep };
+  const server = createServer((req, res) => {
+    if (req.url.startsWith('/v1/s3/ask')) return res.writeHead(404).end();
+    if (req.url.startsWith('/v1/s3/record/search')) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ code: 'INVALID_INPUT', message: `bad ${evil}` }));
+    }
+    if (req.url.startsWith('/v1/s3/record')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        run: { run_id: '01960000-0000-7000-8000-000000000901', model_id: 'm', status: 'Failed', step_count: 1,
+          total_tokens: 1, dataset: 'agent', tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: 'ab' } },
+        atif: null,
+        steps: [{ role: 'Assistant', tokens: [65], timestamp_ns: 0, latency_us: 0, reward: null, tool_calls: [],
+          attributes: { nested, tooDeep }, loss_mask: null, logprobs: null, kv_cache_hash: null, encoding: {} }],
+      }));
+    }
+    res.writeHead(404).end();
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { client, call } = await mcp({ PATH: process.env.PATH, MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
+    MAXQ_API_KEY: 'test-key', MAXQ_NAMESPACE: 'sample', MAXQ_MODE: 'read' });
+  t.after(() => client.close());
+  const step = await call('replay', { run: '01960000-0000-7000-8000-000000000901', step: 0 });
+  assert.equal(step.error, false, JSON.stringify(step.data));
+  const text = JSON.stringify(step.data);
+  assert.ok(!text.includes('\u202e') && !text.includes('\\u001b'), text);
+  assert.ok(text.includes('[value nested too deeply]'), text);
+  const failed = await call('search', { status: 'Failed' });
+  assert.equal(failed.error, true);
+  const detail = JSON.stringify(failed.data);
+  assert.ok(!detail.includes('\u202e') && !detail.includes('\\u001b'), detail);
+  assert.ok(String(failed.data.detail).includes('bad'), detail);
+});

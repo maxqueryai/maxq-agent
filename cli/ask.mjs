@@ -65,7 +65,7 @@ export async function ask(config, command, words, invoke) {
     const tool = list.tools.find(tool => tool.name === command);
     if (!tool) return list.tools.map(tool => tool.name);
     if (words.includes('--help') || words.includes('-h')) print(process.stdout, help(tool, invoke));
-    else print(process.stdout, await callTool(config, tool, parameters(tool, words), { files: true }));
+    else print(process.stdout, await callTool(config, tool, parameters(tool, words), { files: true, inside: process.cwd() }));
   } catch (error) {
     if (!error.said) throw error;
     print(process.stderr, error.message + '\n' + remaining());

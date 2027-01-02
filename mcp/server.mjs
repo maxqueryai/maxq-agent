@@ -26,9 +26,11 @@ const forkConfirmSchema = z.object({
   approve: z.boolean().default(true).describe('Approve creating this child branch.'),
 });
 
+const DEEPEST = 32;
 function sanitizeDeep(value, depth = 0) {
   if (typeof value === 'string') return sanitizeText(value);
-  if (depth > 12 || !value || typeof value !== 'object') return value;
+  if (!value || typeof value !== 'object') return value;
+  if (depth >= DEEPEST) return '[value nested too deeply]';
   if (Array.isArray(value)) return value.map(item => sanitizeDeep(item, depth + 1));
   const out = {};
   for (const [k, v] of Object.entries(value)) out[sanitizeText(k)] = sanitizeDeep(v, depth + 1);
@@ -98,9 +100,10 @@ const TOKENS_LINE = 'Results end with "tokens remaining: X", the estimated token
 
 // Some clients show the model only structuredContent, so it carries the line too.
 function finish(data, line, ok) {
+  const safe = sanitizeDeep(data);
   return {
-    content: [data, line].map(x => ({ type: 'text', text: typeof x === 'string' ? x : JSON.stringify(x) })),
-    ...(ok ? { structuredContent: { ...data, tokens_remaining: parseInt(line.slice(18)), tokens_remaining_line: line } } : { isError: true }),
+    content: [safe, line].map(x => ({ type: 'text', text: typeof x === 'string' ? x : JSON.stringify(x) })),
+    ...(ok ? { structuredContent: { ...safe, tokens_remaining: parseInt(line.slice(18)), tokens_remaining_line: line } } : { isError: true }),
   };
 }
 
@@ -225,7 +228,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         description: 'Operation input fields, types, and defaults for this profile.',
         mimeType: 'text/markdown',
       },
-      async () => ({ contents: [{ uri: opsUri, mimeType: 'text/markdown', text: reference([config.mode], ask) }] }),
+      async () => ({ contents: [{ uri: opsUri, mimeType: 'text/markdown', text: sanitizeText(reference([config.mode], ask)) }] }),
     );
   }
   if (tools.replay) {
@@ -326,7 +329,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       if (onAnswer) await Promise.race([onAnswer(), sleep(1000, undefined, { ref: false })]);
       const beside = kept(tools, ask);
       return { tools: [
-        ...(ask?.tools ?? []).map(tool => ({ ...tool, annotations: annotations() })),
+        ...(ask?.tools ?? []).map(tool => ({ ...tool, description: sanitizeText(tool.description), ...(tool.inputSchema === undefined ? {} : { inputSchema: sanitizeDeep(tool.inputSchema) }), annotations: annotations() })),
         ...Object.entries(schemas(beside)).map(([name, { input }]) => ({ name, ...shown(beside[name]), inputSchema: input })),
       ] };
     });

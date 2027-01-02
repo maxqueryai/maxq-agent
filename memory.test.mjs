@@ -135,6 +135,9 @@ test('memory tools follow read and write profiles', { skip }, async t => {
     ['stats', 'search', 'query', 'replay', 'model_input', 'prompt_before', 'fork', 'append', 'finish', 'remember', 'recall', 'forget', 'list']);
   const remembered = await write.call('remember', { content: 'Temporary note.', kind: 'observation', ttl_s: 0.05 });
   assert.equal(remembered.error, false, JSON.stringify(remembered.data));
+  const huge = await write.call('remember', { content: 'Never expired by accident.', kind: 'observation', ttl_s: 1e308 });
+  assert.equal(huge.error, true);
+  assert.match(JSON.stringify(huge.data), /ttl_s is too large/);
   assert.ok(remembered.data.expires_at_ms > Date.now() - 1000);
   await new Promise(done => setTimeout(done, 120));
   assert.equal((await read.call('recall', { query: 'temporary' })).data.count, 0);
