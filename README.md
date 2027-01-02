@@ -44,14 +44,15 @@ read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=
 both. `fork` and `usage` stay.
 
 The server's own tools do not show runs that were ingested as token batches, or text that was stored only as byte
-tokens. With `maxq-agent` and the local MCP server, `search` and `replay` read recorded and imported runs; `query`
-also counts token-batch runs and returns their IDs, but `replay` does not open them yet. Open token-batch runs with
-the Python SDK (`client.s3_rebuild(prefix, run_id)`).
+tokens. `maxq-agent` and local MCP with `MAXQ_ALL_TOOLS=1` decode recorded and imported runs whose text is stored
+only as UTF-8 byte tokens. Token-batch runs are counted by `query` with IDs, but `search` returns no hits and
+`replay` answers `not_found`; open them with the Python SDK (`client.s3_rebuild(prefix, run_id)`).
 
 With other servers, and for a hosted connection to an account with several projects, you get `stats`, `search`,
-`query`, `replay` and `model_input` as before. Pass `namespace` on every call for an account-wide hosted
-connection. A run whose status is `Unknown` has no known outcome: `search` for `Failed` or `Succeeded` leaves it
-out, and some may have failed, so count runs by status and report `Unknown` too.
+`query`, `replay`, `model_input`, `recall` and `list`; a write profile adds `fork`, `remember` and `forget`. Pass
+`namespace` on every call for an account-wide hosted connection. A run whose status is `Unknown` has no known
+outcome: `search` for `Failed` or `Succeeded` leaves it out, and some may have failed, so count runs by status and
+report `Unknown` too.
 
 ## CLI
 

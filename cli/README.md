@@ -1,7 +1,7 @@
 # MaxQ CLI
 
-Find failed runs, count outcomes, read what an agent did and what its tools returned, and reconstruct a run from the
-terminal.
+Find failed runs, count outcomes, read what an agent did and what its tools returned, reconstruct a run, and keep
+persistent memories from the terminal.
 
 ## Install
 
@@ -22,10 +22,11 @@ wheel the server serves at `/v1/sdk/python` (or `pip install ./clients/python` f
 ## Connect
 
 Create a read key in [Keys](https://app.maxquery.dev/keys). Replace `my-corpus` with your namespace name and enter
-the key at the hidden prompt. `lab` names the local profile.
+the key at the hidden prompt. `lab` names the local profile. For hosted MaxQ use `https://api.maxquery.dev`; for
+another server pass its base URL, for example `https://your-maxq-base-url`.
 
 ```sh
-maxq-agent connect lab https://your-maxq-base-url read my-corpus
+maxq-agent connect lab https://api.maxquery.dev read my-corpus
 ```
 
 To run without saving a profile on disk, inject `MAXQ_URL`, `MAXQ_API_KEY`, `MAXQ_MODE`, and `MAXQ_NAMESPACE` from
@@ -70,9 +71,23 @@ To rank common errors in failed runs, for example:
 maxq-agent lab query '{"filter":{"field":["status","eq","Failed"]},"compare":{"field":["status","eq","Succeeded"]},"top_errors":true,"group":"step.failure","limit":5}'
 ```
 
-`maxq-agent` reads recorded and imported runs. Token-batch/bulk runs are counted by `query` but `search` returns no
-hits and `replay` does not open them; use the Python SDK (`client.s3_rebuild`). `fork` creates a `Running` child and
-needs explicit confirmation; append and finish it with the Python SDK. For the route map, see the bundled skill.
+`maxq-agent` and local MCP with `MAXQ_ALL_TOOLS=1` read recorded and imported runs, including text stored only as
+UTF-8 byte tokens. Token-batch runs are counted by `query` with IDs, but `search` returns no hits and `replay` answers
+`not_found`; open them with the Python SDK (`client.s3_rebuild(prefix, run_id)`). `fork` creates a `Running` child and
+needs explicit confirmation; finish it with the Python SDK. For the route map, see the bundled skill.
+
+## Persistent memory
+
+Memory operations work with any read or write profile and are stored as trace runs in dataset `memory`. With a write profile named `work`:
+
+```sh
+maxq-agent work remember '{"content":"The user timezone is Asia/Tokyo.","kind":"fact","subject":"user.timezone","tags":["profile"],"importance":0.8}'
+maxq-agent work recall '{"query":"timezone"}'
+maxq-agent work list
+maxq-agent work forget '{"subject":"user.timezone","kind":"fact"}'
+```
+
+`remember` with the same `kind` and `subject` supersedes the older value; identical content deduplicates. `forget` deletes the whole group, including superseded versions, and needs a write profile. `recall` and `list` also work with a read profile.
 
 ## Scripts
 
