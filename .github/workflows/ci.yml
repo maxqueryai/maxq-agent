@@ -22,7 +22,8 @@ jobs:
       - run: npm run build
       - run: |
           for file in dist/*.tgz; do
-            test "$(wc -c < "$file")" -le 32768
+            # Memory, trace and branch tools take both archives past the old 32 KiB cap; stay under 64 KiB.
+            test "$(wc -c < "$file")" -le 65536
             tar -tzf "$file" | grep -qx 'package/LICENSE'
             tar -tzf "$file" | grep -qx 'package/README.md'
             tar -xOf "$file" package/package.json | jq -e '
